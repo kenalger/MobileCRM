@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cd:*)",
+      "Bash(taskkill:*)",
+      "Bash(xargs ls:*)",
+      "Bash(pushd \"C:\\\\Users\\\\Ken\\\\Documents\\\\MyvanHoldingsIncAPI\\\\CRMMHIWEB\\\\crmmhiweb\")"
+    ]
+  },
+  "enabledMcpjsonServers": [
+    "supabase"
+  ],
+  "enableAllProjectMcpServers": true
+}

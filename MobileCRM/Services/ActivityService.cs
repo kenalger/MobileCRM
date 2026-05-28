@@ -1,0 +1,239 @@
+using MobileCRM.Data;
+using MobileCRM.DTOs.Activities;
+using MobileCRM.DTOs.Common;
+using MobileCRM.Models;
+using MobileCRM.Repositories;
+
+namespace MobileCRM.Services;
+
+public class ActivityService : IActivityService
+{
+    private readonly IActivityRepository _activityRepo;
+    private readonly IActivityTypeRepository _activityTypeRepo;
+    private readonly IOpportunityRepository _opportunityRepo;
+    private readonly ISupabaseStorageService _storage;
+    private readonly AppDbContext _context;
+
+    public ActivityService(
+        IActivityRepository activityRepo,
+        IActivityTypeRepository activityTypeRepo,
+        IOpportunityRepository opportunityRepo,
+        ISupabaseStorageService storage,
+        AppDbContext context)
+    {
+        _activityRepo = activityRepo;
+        _activityTypeRepo = activityTypeRepo;
+        _opportunityRepo = opportunityRepo;
+        _storage = storage;
+        _context = context;
+    }
+
+    public async Task<ActivityResponse> CreateAsync(
+        Guid opportunityId, CreateActivityRequest request, int salesPersonId, int organizationId)
+    {
+        var opportunity = await _opportunityRepo.GetByIdAsync(opportunityId, organizationId);
+        if (opportunity == null)
+            throw new InvalidOperationException("Opportunity not found.");
+
+        if (string.Equals(opportunity.Status, "Won", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(opportunity.Status, "Lost", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException(
+                $"This deal is already marked as {opportunity.Status}. Activities can no longer be added to a closed deal.");
+
+        // Resolve ActivityType — either by id (preferred) or by legacy Type string.
+        ActivityType? activityType = null;
+        if (request.ActivityTypeId.HasValue)
+        {
+            activityType = await _activityTypeRepo.GetByIdAsync(request.ActivityTypeId.Value, organizationId);
+            if (activityType == null)
+                throw new InvalidOperationException("Activity type not found for this organization.");
+            if (!activityType.IsActive)
+                throw new InvalidOperationException("Activity type is disabled.");
+        }
+        else if (!string.IsNullOrWhiteSpace(request.Type))
+        {
+            // Legacy path: try to map free-text Type to a seeded ActivityType for this org.
+            activityType = await _activityTypeRepo.GetByNameAsync(request.Type.Trim(), organizationId);
+        }
+        else
+        {
+            throw new InvalidOperationException("Either ActivityTypeId or Type must be provided.");
+        }
+
+        // Derive the final string Type for backward compat (legacy Type column stays in sync).
+        var resolvedTypeName = activityType?.Name ?? request.Type?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(resolvedTypeName))
+            throw new InvalidOperationException("Activity type could not be resolved.");
+
+        var subject = string.IsNullOrWhiteSpace(request.Subject) ? null : request.Subject.Trim();
+
+        var activity = new Activity
+        {
+            SalesPersonId = salesPersonId,
+            OpportunityId = opportunityId,
+            ActivityTypeId = activityType?.Id,
+            Type = resolvedTypeName.Length > 20 ? resolvedTypeName.Substring(0, 20) : resolvedTypeName,
+            Subject = subject,
+            Timestamp = DateTime.UtcNow,
+            Location = request.Location
+        };
+
+        await _activityRepo.CreateAsync(activity);
+        if (activityType != null) activity.ActivityType = activityType;
+
+        // ── History: ActivityAdded ──
+        // Recorded against the deal so "Movement of Sales Representative" reflects
+        // every interaction the rep logs against any opportunity.
+        _context.OpportunityHistories.Add(new OpportunityHistory
+        {
+            Id = Guid.NewGuid(),
+            OpportunityId = opportunityId,
+            OrganizationId = organizationId,
+            Type = "ActivityAdded",
+            OldValue = null,
+            NewValue = activity.Type,
+            ChangedByUserId = salesPersonId == 0 ? null : salesPersonId,
+            CreatedAtUtc = DateTime.UtcNow,
+        });
+        await _context.SaveChangesAsync();
+
+        return MapToResponse(activity);
+    }
+
+    public async Task<PagedResponse<ActivityResponse>?> GetByOpportunityIdAsync(
+        Guid opportunityId, int organizationId, int page, int pageSize)
+    {
+        var opportunity = await _opportunityRepo.GetByIdAsync(opportunityId, organizationId);
+        if (opportunity == null) return null;
+
+        var (items, totalCount) = await _activityRepo.GetByOpportunityIdAsync(opportunityId, page, pageSize);
+
+        return new PagedResponse<ActivityResponse>
+        {
+            Items = items.Select(MapToResponse).ToList(),
+            Page = page,
+            PageSize = pageSize,
+            TotalCount = totalCount
+        };
+    }
+
+    public async Task<ActivitySummaryResponse> GetSummaryAsync(
+        int organizationId, DateTime? from, DateTime? to)
+    {
+        // Aggregate counts dynamically per ActivityType for the org. Falls back
+        // to the legacy Type string when an activity row hasn't been linked.
+        var counts = await _activityRepo.GetTypeCountsForOrganizationAsync(organizationId, from, to);
+
+        var call    = counts.TryGetValue("Call", out var c)    ? c : 0;
+        var message = counts.TryGetValue("Message", out var m) ? m : 0;
+        var meeting = counts.TryGetValue("Meeting", out var g) ? g : 0;
+
+        return new ActivitySummaryResponse
+        {
+            CallCount = call,
+            MessageCount = message,
+            MeetingCount = meeting,
+            TotalActivities = counts.Values.Sum(),
+            ByType = counts.Select(kv => new ActivityTypeCount
+            {
+                Type = kv.Key,
+                Count = kv.Value,
+            }).ToList(),
+        };
+    }
+
+    public async Task<ActivityAttachmentResponse> AttachFileAsync(
+        Guid opportunityId,
+        int activityId,
+        Stream content,
+        string fileName,
+        string contentType,
+        long fileSize,
+        int uploadedBy,
+        int organizationId,
+        CancellationToken cancellationToken = default)
+    {
+        // Validate the opportunity belongs to the org and the activity belongs
+        // to the opportunity. This is the tenant-isolation seam for uploads.
+        var opportunity = await _opportunityRepo.GetByIdAsync(opportunityId, organizationId);
+        if (opportunity == null)
+            throw new InvalidOperationException("Opportunity not found.");
+
+        var activity = await _activityRepo.GetByIdAsync(activityId);
+        if (activity == null || activity.OpportunityId != opportunityId)
+            throw new InvalidOperationException("Activity not found for this opportunity.");
+
+        if (content == null) throw new InvalidOperationException("File content is required.");
+        if (string.IsNullOrWhiteSpace(fileName)) fileName = "upload";
+
+        // Sanitize filename and build a unique storage path inside the
+        // configured bucket. Files are organised as
+        // {bucket}/{organizationId}/{activityId}/{guid}-{filename}
+        // so debugging in the Supabase UI is straightforward.
+        var safeName = SanitizeFileName(fileName);
+        var objectKey = $"{organizationId}/{activityId}/{Guid.NewGuid():N}-{safeName}";
+
+        await using var ms = new MemoryStream();
+        await content.CopyToAsync(ms, cancellationToken);
+        var bytes = ms.ToArray();
+
+        var url = await _storage.UploadAsync(objectKey, bytes, contentType, cancellationToken);
+
+        var attachment = await _activityRepo.AddAttachmentAsync(new ActivityAttachment
+        {
+            ActivityId = activityId,
+            FileName = fileName.Length > 255 ? fileName.Substring(0, 255) : fileName,
+            FileUrl = url.Length > 1000 ? url.Substring(0, 1000) : url,
+            FileType = string.IsNullOrWhiteSpace(contentType) ? null : contentType,
+            FileSize = fileSize > 0 ? fileSize : bytes.LongLength,
+            UploadedAt = DateTime.UtcNow,
+            UploadedBy = uploadedBy,
+        });
+
+        return MapToAttachmentResponse(attachment);
+    }
+
+    private static string SanitizeFileName(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var cleaned = new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray());
+        // Collapse whitespace to underscores so the URL stays clean.
+        return System.Text.RegularExpressions.Regex.Replace(cleaned, @"\s+", "_");
+    }
+
+    private static ActivityAttachmentResponse MapToAttachmentResponse(ActivityAttachment a)
+    {
+        return new ActivityAttachmentResponse
+        {
+            Id = a.Id,
+            ActivityId = a.ActivityId,
+            FileName = a.FileName,
+            FileUrl = a.FileUrl,
+            FileType = a.FileType,
+            FileSize = a.FileSize,
+            UploadedAt = a.UploadedAt,
+            UploadedBy = a.UploadedBy,
+        };
+    }
+
+    private static ActivityResponse MapToResponse(Activity activity)
+    {
+        return new ActivityResponse
+        {
+            Id = activity.Id,
+            SalesPersonId = activity.SalesPersonId,
+            Type = activity.Type,
+            ActivityTypeId = activity.ActivityTypeId,
+            ActivityTypeName = activity.ActivityType?.Name,
+            ActivityTypeCategory = activity.ActivityType?.Category,
+            Subject = activity.Subject,
+            Timestamp = activity.Timestamp,
+            OpportunityId = activity.OpportunityId,
+            Location = activity.Location,
+            Attachments = activity.Attachments?
+                .OrderBy(at => at.UploadedAt)
+                .Select(MapToAttachmentResponse)
+                .ToList() ?? new List<ActivityAttachmentResponse>(),
+        };
+    }
+}
