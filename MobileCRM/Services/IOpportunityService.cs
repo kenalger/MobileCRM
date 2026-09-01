@@ -16,7 +16,7 @@ public interface IOpportunityService
         IReadOnlyList<string>? statuses = null,
         IReadOnlyList<string>? ratings = null,
         IReadOnlyList<int>? ownerUserIds = null,
-        bool includeReleased = false,
+        IReadOnlyList<Guid>? personIds = null,
         bool releasedOnly = false);
     Task<OpportunityResponse> CreateAsync(CreateOpportunityRequest request, int ownerUserId, int organizationId);
     Task<OpportunityResponse?> UpdateAsync(Guid id, UpdateOpportunityRequest request, int organizationId, int changedByUserId = 0);
@@ -37,4 +37,14 @@ public interface IOpportunityService
     /// released. Records an OpportunityHistory entry.
     /// </summary>
     Task<OpportunityResponse?> ClaimAsync(Guid id, int claimingUserId, int organizationId);
+
+    /// <summary>
+    /// Push a Won deal to Movere as a dispatch record. Won-only; idempotent
+    /// (re-push is a no-op returning the cached remote id unless <paramref name="force"/>
+    /// is true). Requires an active Movere connection for the org. Manufacturing
+    /// orgs only — enforced by <c>[RequireManufacturingOrg]</c> at the controller.
+    /// See Skills/connectiontoacs.md.
+    /// </summary>
+    Task<ConvertToDispatchResponse> ConvertToDispatchAsync(
+        int organizationId, int currentUserId, Guid id, bool force, CancellationToken ct);
 }

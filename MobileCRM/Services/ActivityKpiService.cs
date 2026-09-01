@@ -217,11 +217,21 @@ public class ActivityKpiService : IActivityKpiService
         // the legacy lowercase name (covers historical activities not yet linked).
         // Window is half-open [fromUtc, toUtcExclusive) so a Manila day at the
         // month boundary is counted in exactly one month.
+        //
+        // The OrganizationId filter is load-bearing: without it a user who is a
+        // member of two orgs had activities logged in org B counted toward their
+        // KPI in org A. That was previously unfixable here (Activity had no
+        // tenant key of its own); it does now.
+        //
+        // Note there is deliberately NO join to Opportunity — attainment keys off
+        // the rep, the type and the window, which is why contact-level activities
+        // with a NULL DealId are credited automatically.
         var activities = await (
             from a in _db.Activities
             join at in _db.ActivityTypes on a.ActivityTypeId equals at.Id into atGroup
             from at in atGroup.DefaultIfEmpty()
-            where userIds.Contains(a.SalesPersonId)
+            where a.OrganizationId == organizationId
+                  && userIds.Contains(a.SalesPersonId)
                   && a.Timestamp >= fromUtc
                   && a.Timestamp < toUtcExclusive
             let actName = at != null ? at.Name : a.Type
@@ -276,25 +286,26 @@ public class ActivityKpiService : IActivityKpiService
 
     public async Task<ContactActivityReportResponse> GetContactActivityReportAsync(int organizationId, DateTime? from, DateTime? to)
     {
-        // Activities ↔ Person is indirect: Activity → Opportunity → Person.
+        // Activity ↔ Person is now direct: PersonId is denormalized onto the
+        // activity (stamped from the deal for deal activities, set outright for
+        // contact-level ones), so this no longer joins through Opportunity —
+        // which would have dropped every deal-less contact activity.
         // Normalize the date window to Manila-midnight bounds in UTC; Npgsql 6+
         // refuses to bind a Kind=Unspecified DateTime to a timestamptz column,
         // and the frontend sends bare 'yyyy-MM-dd' Manila-local dates.
         var (fromUtc, toUtcExclusive) = ResolveManilaMonthWindow(from, to);
 
-        // Pull activities + their opportunity's PersonId, plus the legacy Type and
-        // ActivityTypeId. We resolve the dynamic type *name* in a second query rather
-        // than via a LEFT JOIN + `let` in LINQ — keeps the query translatable and
-        // sidesteps an EF Core 6 / Npgsql edge case with nullable left joins.
+        // We resolve the dynamic type *name* in a second query rather than via a
+        // LEFT JOIN + `let` in LINQ — keeps the query translatable and sidesteps
+        // an EF Core 6 / Npgsql edge case with nullable left joins.
         var baseQuery = from a in _db.Activities
-                        join o in _db.Opportunities on a.OpportunityId equals o.Id
-                        where o.OrganizationId == organizationId
-                              && o.PersonId != null
+                        where a.OrganizationId == organizationId
+                              && a.PersonId != null
                               && a.Timestamp >= fromUtc
                               && a.Timestamp < toUtcExclusive
                         select new
                         {
-                            PersonId = o.PersonId!.Value,
+                            PersonId = a.PersonId!.Value,
                             a.OpportunityId,
                             a.Timestamp,
                             LegacyType = a.Type,
@@ -352,7 +363,11 @@ public class ActivityKpiService : IActivityKpiService
                     PersonId = g.Key,
                     PersonName = (p.FirstName + " " + p.LastName).Trim(),
                     CompanyName = p.CompanyName,
-                    OpportunityCount = g.Select(x => x.OpportunityId).Distinct().Count(),
+                    // Deal-less (contact-level) activities must not inflate this —
+                    // a NULL OpportunityId would otherwise count as a distinct deal.
+                    OpportunityCount = g.Where(x => x.OpportunityId != null)
+                                        .Select(x => x.OpportunityId!.Value)
+                                        .Distinct().Count(),
                     TotalActivities = g.Count(),
                     CallCount = byType.TryGetValue("Call", out var c) ? c : 0,
                     MessageCount = byType.TryGetValue("Message", out var m) ? m : 0,

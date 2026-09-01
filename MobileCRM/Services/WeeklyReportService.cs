@@ -60,19 +60,19 @@ public class WeeklyReportService : IWeeklyReportService
     public Task<string> SendWeeklyReportsAsync(int organizationId) =>
         SendReportAsync(organizationId, "weekly");
 
-    public Task<string> SendMonthlyReportsAsync(int organizationId) =>
-        SendReportAsync(organizationId, "monthly");
+    public Task<string> SendMonthlyReportsAsync(int organizationId, int? year = null, int? month = null) =>
+        SendReportAsync(organizationId, "monthly", year, month);
 
     public Task<WeeklyReportsResponse?> GenerateWeeklyReportsAsync(int organizationId) =>
         GenerateReportAsync(organizationId, "weekly");
 
-    public Task<WeeklyReportsResponse?> GenerateMonthlyReportsAsync(int organizationId) =>
-        GenerateReportAsync(organizationId, "monthly");
+    public Task<WeeklyReportsResponse?> GenerateMonthlyReportsAsync(int organizationId, int? year = null, int? month = null) =>
+        GenerateReportAsync(organizationId, "monthly", year, month);
 
     // ── Shared send pipeline ────────────────────────────────────────────────
-    private async Task<string> SendReportAsync(int organizationId, string periodKey)
+    private async Task<string> SendReportAsync(int organizationId, string periodKey, int? year = null, int? month = null)
     {
-        var report = await GenerateReportAsync(organizationId, periodKey);
+        var report = await GenerateReportAsync(organizationId, periodKey, year, month);
         if (report == null) return "Organization not found.";
 
         var org = await _db.Organizations
@@ -137,7 +137,11 @@ public class WeeklyReportService : IWeeklyReportService
     }
 
     // ── Shared report generation ────────────────────────────────────────────
-    private async Task<WeeklyReportsResponse?> GenerateReportAsync(int organizationId, string periodKey)
+    // year/month apply only to monthly mode. Both must be supplied together;
+    // otherwise the service falls back to the previous calendar month (the
+    // background-scheduler default). Invalid combinations are rejected upstream
+    // by the controller, so this layer trusts the inputs.
+    private async Task<WeeklyReportsResponse?> GenerateReportAsync(int organizationId, string periodKey, int? year = null, int? month = null)
     {
         var org = await _db.Organizations
             .Include(o => o.Members.Where(m => m.User != null)).ThenInclude(m => m.User)
@@ -151,14 +155,28 @@ public class WeeklyReportService : IWeeklyReportService
 
         if (periodKey == "monthly")
         {
-            // Previous calendar month — full window from the 1st to the last day,
-            // recorded on the 1st Monday of the *current* month.
-            //   periodStart = 1st of previous month
-            //   periodEnd   = 1st of current month (exclusive upper bound)
-            var firstOfThisMonth = new DateTime(now.Year, now.Month, 1);
-            periodStart = firstOfThisMonth.AddMonths(-1);
-            periodEnd = firstOfThisMonth;
-            priorStart = priorEnd = DateTime.MinValue; // no comparison for monthly
+            // Full calendar month. By default we pick the previous month (the
+            // background-scheduler behavior); when an explicit year/month is
+            // supplied (admin "pick a month" UI), we anchor on that month instead.
+            //   periodStart = 1st of target month
+            //   periodEnd   = 1st of next month (exclusive upper bound)
+            // Constructor must specify DateTimeKind.Utc — Npgsql rejects
+            // Unspecified Kind for `timestamp with time zone` columns
+            // (CreatedAtUtc, CompleteAt, etc.). The default DateTime constructor
+            // yields Kind=Unspecified, which breaks every downstream EF query
+            // that filters by these period bounds.
+            DateTime anchor;
+            if (year.HasValue && month.HasValue)
+            {
+                anchor = new DateTime(year.Value, month.Value, 1, 0, 0, 0, DateTimeKind.Utc);
+            }
+            else
+            {
+                anchor = new DateTime(now.Year, now.Month, 1, 0, 0, 0, DateTimeKind.Utc).AddMonths(-1);
+            }
+            periodStart = anchor;
+            periodEnd = anchor.AddMonths(1);
+            priorStart = priorEnd = DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc); // no comparison for monthly
             periodLabel = $"{periodStart:MMMM yyyy}";
             includeWoW = false;
         }
@@ -190,9 +208,14 @@ public class WeeklyReportService : IWeeklyReportService
             .Where(o => o.OrganizationId == organizationId)
             .ToListAsync();
 
+        // Filter on Activity.OrganizationId, NOT through the Opportunity nav.
+        // OpportunityId is nullable now (contact-level activities have no deal),
+        // so the old `a.Opportunity != null && a.Opportunity.OrganizationId == x`
+        // still compiled but silently excluded them — which would have made the
+        // weekly email's KPI attainment disagree with the KPI report page.
         var activities = await _db.Activities
             .Include(a => a.ActivityType)
-            .Where(a => a.Opportunity != null && a.Opportunity.OrganizationId == organizationId)
+            .Where(a => a.OrganizationId == organizationId)
             .ToListAsync();
 
         // Active activity types currently configured for this org. Used to drive
@@ -529,14 +552,35 @@ public class WeeklyReportService : IWeeklyReportService
             var messagesTarget = TargetFor("Message");
             var meetingsTarget = TargetFor("Meeting");
 
-            // Aggregate KPI attainment: lifetime activities (any type) by this
-            // rep ÷ monthly KPI pro-rated to TODAY × 100.
-            //   num   = total activities ever logged by this rep
-            //   denom = sum(monthly KPI targets) × today.Day ÷ 30
-            var today = DateTime.UtcNow;
+            // Aggregate KPI attainment — formula differs by report period.
+            //
+            //   Monthly (full past calendar month):
+            //     num   = LIFETIME activities by this rep (matches the "Total"
+            //             column shown on the per-type scorecard)
+            //     denom = sum(monthly KPI targets) — the full monthly target
+            //     "Cumulative progress against the rep's monthly KPI."
+            //
+            //   Weekly (in-progress month, running tally):
+            //     num   = lifetime activities by this rep
+            //     denom = sum(monthly KPI targets) × today.Day ÷ 30
+            //     "How are you tracking against your monthly target so far?"
             var rawMonthlyKpiTotal = userKpis.Sum(k => k.TargetActivityCount);
-            var totalKpiTarget = (int)Math.Round(rawMonthlyKpiTotal * today.Day / 30.0);
-            var totalKpiActual = memberAllActivities.Count;
+            int totalKpiTarget;
+            int totalKpiActual;
+            int kpiAttainmentDayOfMonth;
+            if (periodKey == "monthly")
+            {
+                totalKpiActual = memberAllActivities.Count;
+                totalKpiTarget = rawMonthlyKpiTotal;
+                kpiAttainmentDayOfMonth = DateTime.DaysInMonth(weekStart.Year, weekStart.Month);
+            }
+            else
+            {
+                var today = DateTime.UtcNow;
+                totalKpiActual = memberAllActivities.Count;
+                totalKpiTarget = (int)Math.Round(rawMonthlyKpiTotal * today.Day / 30.0);
+                kpiAttainmentDayOfMonth = today.Day;
+            }
             var hasKpi = userKpis.Count > 0 && totalKpiTarget > 0;
             var overallAttainment = hasKpi
                 ? Math.Round(totalKpiActual * 100.0 / totalKpiTarget, 1)
@@ -595,7 +639,7 @@ public class WeeklyReportService : IWeeklyReportService
                 KpiTotalTarget = totalKpiTarget,
                 KpiTotalActual = totalKpiActual,
                 KpiMonthlyTargetTotal = rawMonthlyKpiTotal,
-                KpiAttainmentDayOfMonth = today.Day,
+                KpiAttainmentDayOfMonth = kpiAttainmentDayOfMonth,
                 Kpis = kpiRows,
                 ActivityScorecard = scorecard,
 
@@ -639,8 +683,25 @@ public class WeeklyReportService : IWeeklyReportService
             .ToDictionary(g => g.Key, g => g.Max(h => (DateTime?)h.CreatedAtUtc));
 
         // Most recent Activity.Timestamp per deal + lifetime activity count.
+        // Deal-less rows are excluded here — grouping on a nullable key would
+        // collapse every contact-level activity in the org into one bogus
+        // "null deal" bucket. They are folded in per-contact just below.
         var activityStatsByDeal = activities
-            .GroupBy(a => a.OpportunityId)
+            .Where(a => a.OpportunityId != null)
+            .GroupBy(a => a.OpportunityId!.Value)
+            .ToDictionary(g => g.Key, g => new
+            {
+                Count = g.Count(),
+                Last = g.Max(a => (DateTime?)a.Timestamp),
+            });
+
+        // Pre-deal activity on the deal's contact counts as movement — the same
+        // read-time union the deal timeline, idle-deal and stale-deal queries
+        // use. Without this a deal created off a well-worked contact would be
+        // reported as inactive on the day it was created.
+        var contactActivityStats = activities
+            .Where(a => a.OpportunityId == null && a.PersonId != null)
+            .GroupBy(a => a.PersonId!.Value)
             .ToDictionary(g => g.Key, g => new
             {
                 Count = g.Count(),
@@ -659,6 +720,16 @@ public class WeeklyReportService : IWeeklyReportService
                 activityStatsByDeal.TryGetValue(d.Id, out var actStats);
                 var lastActivity = actStats?.Last;
                 var activityCount = actStats?.Count ?? 0;
+
+                // Fold in the contact's pre-deal activity.
+                if (d.PersonId.HasValue
+                    && contactActivityStats.TryGetValue(d.PersonId.Value, out var contactStats))
+                {
+                    activityCount += contactStats.Count;
+                    if (contactStats.Last.HasValue
+                        && (!lastActivity.HasValue || contactStats.Last > lastActivity))
+                        lastActivity = contactStats.Last;
+                }
 
                 // Latest movement across BOTH OpportunityHistory and Activities.
                 // Falls back to the deal's CreatedAtUtc so a brand-new untouched
@@ -942,16 +1013,19 @@ public class WeeklyReportService : IWeeklyReportService
                 {
                     var (badgeIcon, badgeText, badgeColor) = AttainmentBadge(m.OverallKpiAttainmentPercent);
                     // Plain-language formula so the rep can see exactly how the
-                    // percentage was derived. Mirrors the calculation in
-                    // BuildTeamPerformanceReport:
-                    //   target = monthlyKpiTotal × dayOfMonth ÷ 30
-                    //   percent = lifetimeActivities ÷ target × 100
+                    // percentage was derived. Branches by period so each report
+                    // mirrors its calculation in BuildTeamPerformanceReport:
+                    //   Monthly: lifetimeActivities ÷ monthlyKpiTotal × 100
+                    //   Weekly:  lifetimeActivities ÷ (monthlyKpiTotal × dayOfMonth ÷ 30) × 100
+                    string formula = r.PeriodKey == "monthly"
+                        ? $"{m.KpiTotalActual} total activities &divide; {m.KpiMonthlyTargetTotal} monthly KPI"
+                        : $"{m.KpiTotalActual} total activities &divide; ({m.KpiMonthlyTargetTotal} monthly KPI &times; {m.KpiAttainmentDayOfMonth} days &divide; 30 = {m.KpiTotalTarget})";
                     kpiLine = $@"<div style=""margin-top:8px;"">
         <span style=""color:{brandBlue};font-weight:800;background:#eaf6fa;padding:3px 10px;border-radius:6px;display:inline-block;"">KPI attainment: {m.OverallKpiAttainmentPercent:F1}% ({m.KpiTotalActual}/{m.KpiTotalTarget})</span>
         <span style=""color:{badgeColor};font-weight:700;margin-left:8px;font-size:12px;"">{badgeIcon} {badgeText}</span>
         <div style=""margin-top:6px;color:{mute};font-size:11px;font-style:italic;line-height:1.5;"">
           <strong style=""color:#475569;font-style:normal;"">How it's calculated:</strong>
-          {m.KpiTotalActual} total activities &divide; ({m.KpiMonthlyTargetTotal} monthly KPI &times; {m.KpiAttainmentDayOfMonth} days &divide; 30 = {m.KpiTotalTarget})
+          {formula}
           <span style=""color:{badgeColor};font-weight:800;font-size:18px;font-style:normal;margin-left:4px;vertical-align:middle;"">= {m.OverallKpiAttainmentPercent:F1}%</span>
         </div>
       </div>";

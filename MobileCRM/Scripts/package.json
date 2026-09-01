@@ -1,0 +1,14 @@
+{
+  "name": "mobilecrm-scripts",
+  "private": true,
+  "type": "module",
+  "description": "Standalone operational scripts (Meta auto-reply, Google Chat lead notifications).",
+  "scripts": {
+    "leads:dry": "node googlechat-new-leads.mjs",
+    "leads:live": "node googlechat-new-leads.mjs --live",
+    "leads:watch": "node googlechat-new-leads.mjs --live --watch"
+  },
+  "dependencies": {
+    "pg": "^8.13.1"
+  }
+}

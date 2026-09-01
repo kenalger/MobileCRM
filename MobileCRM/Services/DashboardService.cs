@@ -374,8 +374,30 @@ public class DashboardService : IDashboardService
             .ToListAsync();
 
         // ── Deals owned by this user in this org ──
+        //
+        // "Belongs to this rep" semantics: organization → current owner == userId
+        // → AND the deal never arrived via reassignment/claim (no
+        // ProspectReassignmentHistory row with ToUserId == userId).
+        //
+        // Why exclude reassigned-in deals: the modal is a *performance* view.
+        // A deal handed to this rep (manual reassign or claim from the released
+        // pool) was worked by someone else before — the metrics on that deal
+        // (pipeline value, stage progression, etc.) belong to whoever moved it,
+        // not the current owner. Keeping the simple `OwnerUserId == userId`
+        // filter inflates a rep's numbers with inherited work, which is what
+        // the user flagged ("some of this data doesn't belong to Jeo").
+        //
+        // Implementation note: ToUserId == userId catches both manual reassigns
+        // AND claims of released deals (ClaimAsync writes a self-reassignment
+        // row with the same shape).
+        var reassignedInDealIds = _db.ProspectReassignmentHistories
+            .Where(h => h.OrganizationId == organizationId && h.ToUserId == userId)
+            .Select(h => h.OpportunityId);
+
         var oppsQuery = _db.Opportunities
-            .Where(o => o.OrganizationId == organizationId && o.OwnerUserId == userId);
+            .Where(o => o.OrganizationId == organizationId
+                && o.OwnerUserId == userId
+                && !reassignedInDealIds.Contains(o.Id));
         if (startDate.HasValue) oppsQuery = oppsQuery.Where(o => o.CreatedAtUtc >= startDate.Value.Date);
         if (endDateExclusive.HasValue) oppsQuery = oppsQuery.Where(o => o.CreatedAtUtc < endDateExclusive.Value);
 
@@ -405,12 +427,23 @@ public class DashboardService : IDashboardService
         var dealIds = dealsRaw.Select(d => d.Id).ToList();
 
         // ── Activities across this user's deals (used for last-activity & interactions counts) ──
+        // Scope to activities this rep personally logged. A deal can be reassigned
+        // between sellers, in which case activities recorded by the previous owner
+        // remain on the deal — they belong to the *deal's* history, not this rep's
+        // performance, so they must be excluded from the rep's modal aggregates.
+        //
+        // Deal-less rows (OpportunityId == null) are the rep's contact-level
+        // activities — logged against a contact that has no deal yet. They count
+        // as interactions with that contact, so they are pulled in here too.
         var activityRows = await _db.Activities
-            .Where(a => dealIds.Contains(a.OpportunityId))
+            .Where(a => a.OrganizationId == organizationId
+                && a.SalesPersonId == userId
+                && (a.OpportunityId == null || dealIds.Contains(a.OpportunityId.Value)))
             .Select(a => new
             {
                 a.Id,
                 a.OpportunityId,
+                a.PersonId,
                 a.Timestamp,
                 a.Type,
                 a.Subject,
@@ -421,7 +454,8 @@ public class DashboardService : IDashboardService
             .ToListAsync();
 
         var lastActivityByDeal = activityRows
-            .GroupBy(a => a.OpportunityId)
+            .Where(a => a.OpportunityId != null)
+            .GroupBy(a => a.OpportunityId!.Value)
             .ToDictionary(g => g.Key, g => g.Max(a => a.Timestamp));
 
         // ── Status-change history (Won/Lost transitions) for closedAt / cycleDays ──
@@ -469,20 +503,19 @@ public class DashboardService : IDashboardService
             };
         }).ToList();
 
-        // ── Per-contact interaction counts derived from their deals' activities ──
-        // A contact's interactions are activities logged against deals where personId == contact.Id.
-        var dealToPersonId = dealsRaw
-            .Where(d => d.PersonId.HasValue)
-            .ToDictionary(d => d.Id, d => d.PersonId!.Value);
-
+        // ── Per-contact interaction counts ──
+        // Activity.PersonId is denormalized (stamped from the deal for deal
+        // activities, set outright for contact-level ones), so this reads the
+        // contact off the activity directly instead of hopping through the deal.
+        // That is what lets pre-deal activity count as an interaction.
         var interactionsByPerson = activityRows
-            .Where(a => dealToPersonId.ContainsKey(a.OpportunityId))
-            .GroupBy(a => dealToPersonId[a.OpportunityId])
+            .Where(a => a.PersonId != null)
+            .GroupBy(a => a.PersonId!.Value)
             .ToDictionary(g => g.Key, g => g.Count());
 
         var lastTouchByPerson = activityRows
-            .Where(a => dealToPersonId.ContainsKey(a.OpportunityId))
-            .GroupBy(a => dealToPersonId[a.OpportunityId])
+            .Where(a => a.PersonId != null)
+            .GroupBy(a => a.PersonId!.Value)
             .ToDictionary(g => g.Key, g => g.Max(a => a.Timestamp));
 
         var contacts = contactsRaw.Select(p => new MemberContact
@@ -593,7 +626,15 @@ public class DashboardService : IDashboardService
             .Take(25)
             .Select(a =>
             {
-                var deal = dealLookup.TryGetValue(a.OpportunityId, out var d) ? d : null;
+                // Contact-level activities have no deal — fall back to the
+                // contact's own name so the feed row still says who was worked.
+                var deal = a.OpportunityId != null && dealLookup.TryGetValue(a.OpportunityId.Value, out var d)
+                    ? d
+                    : null;
+                var contact = deal == null && a.PersonId != null
+                    ? contactsRaw.FirstOrDefault(c => c.Id == a.PersonId.Value)
+                    : null;
+
                 return new MemberRecentActivity
                 {
                     Id = a.Id,
@@ -604,8 +645,9 @@ public class DashboardService : IDashboardService
                     Timestamp = a.Timestamp,
                     OpportunityId = a.OpportunityId,
                     OpportunityName = deal?.Name,
-                    PersonName = deal?.PersonName,
-                    PersonCompanyName = deal?.PersonCompanyName,
+                    PersonName = deal?.PersonName
+                        ?? (contact != null ? $"{contact.FirstName} {contact.LastName}".Trim() : null),
+                    PersonCompanyName = deal?.PersonCompanyName ?? contact?.CompanyName,
                     Location = a.Location,
                 };
             })
@@ -652,10 +694,25 @@ public class DashboardService : IDashboardService
         // Latest activity per deal — used for both "zero activity" and the
         // "no movement in N days" calculation.
         var lastActivityByDeal = await _db.Activities
-            .Where(a => dealIds.Contains(a.OpportunityId))
-            .GroupBy(a => a.OpportunityId)
+            .Where(a => a.OpportunityId != null && dealIds.Contains(a.OpportunityId.Value))
+            .GroupBy(a => a.OpportunityId!.Value)
             .Select(g => new { OpportunityId = g.Key, Last = g.Max(a => a.Timestamp) })
             .ToDictionaryAsync(x => x.OpportunityId, x => x.Last);
+
+        // A deal whose CONTACT was worked before the deal existed is not stale
+        // — same read-time union the deal timeline uses.
+        var stalePersonIds = deals.Where(d => d.PersonId.HasValue)
+            .Select(d => d.PersonId!.Value).Distinct().ToList();
+        var lastActivityByPerson = stalePersonIds.Count == 0
+            ? new Dictionary<Guid, DateTime>()
+            : await _db.Activities
+                .Where(a => a.OrganizationId == organizationId
+                    && a.OpportunityId == null
+                    && a.PersonId != null
+                    && stalePersonIds.Contains(a.PersonId.Value))
+                .GroupBy(a => a.PersonId!.Value)
+                .Select(g => new { PersonId = g.Key, Last = g.Max(a => a.Timestamp) })
+                .ToDictionaryAsync(x => x.PersonId, x => x.Last);
 
         // Latest pipeline movement from OpportunityHistory (stage / status /
         // rating change, activity-added marker, etc.). For "no movement" we
@@ -676,6 +733,11 @@ public class DashboardService : IDashboardService
             DateTime? lastMove = null;
             if (lastAct != default) lastMove = lastAct;
             if (lastHist != default && (!lastMove.HasValue || lastHist > lastMove)) lastMove = lastHist;
+
+            if (d.PersonId.HasValue
+                && lastActivityByPerson.TryGetValue(d.PersonId.Value, out var lastContactAct)
+                && (!lastMove.HasValue || lastContactAct > lastMove))
+                lastMove = lastContactAct;
 
             // If no movement record exists, fall back to the deal's creation
             // date so the variance is honest (a brand-new untouched deal isn't

@@ -15,12 +15,18 @@ public class AuthService : IAuthService
     private readonly AppDbContext _context;
     private readonly IConfiguration _configuration;
     private readonly IEmailService _emailService;
+    private readonly IMaintenanceState _maintenance;
 
-    public AuthService(AppDbContext context, IConfiguration configuration, IEmailService emailService)
+    public AuthService(
+        AppDbContext context,
+        IConfiguration configuration,
+        IEmailService emailService,
+        IMaintenanceState maintenance)
     {
         _context = context;
         _configuration = configuration;
         _emailService = emailService;
+        _maintenance = maintenance;
     }
 
     public async Task Register(RegisterRequest request)
@@ -72,7 +78,7 @@ public class AuthService : IAuthService
         await SendVerificationEmail(user);
     }
 
-    public async Task<AuthResponse> Login(LoginRequest request)
+    public async Task<AuthResponse> Login(LoginRequest request, string? ipAddress = null)
     {
         var user = await _context.Users
             .Include(u => u.OrganizationMemberships)
@@ -89,14 +95,43 @@ public class AuthService : IAuthService
         // (POST /api/account/request-enable + verify-enable).
         if (user.IsDisabled)
         {
-            throw new UnauthorizedAccessException(
-                "Your account is disabled. Please verify your email to re-enable your account.");
+            // A super-admin suspension is not self-recoverable, so do NOT point
+            // the user at the request-enable flow — that path refuses them and
+            // the mismatched instruction just reads as a broken app.
+            throw new UnauthorizedAccessException(user.DisabledBySuperAdmin
+                ? "Your account has been suspended by an administrator. Please contact support."
+                : "Your account is disabled. Please verify your email to re-enable your account.");
         }
+
+        // Maintenance lockout. Checked AFTER credential verification so the
+        // response can't be used to probe which emails exist, and only for
+        // non-super-admins — the operator who enabled maintenance must still
+        // be able to sign in and turn it off.
+        if (!user.IsSuperAdmin)
+        {
+            var maintenance = await _maintenance.GetAsync();
+            if (maintenance.IsEnabled)
+            {
+                throw new MaintenanceModeException(maintenance.Message
+                    ?? "The system is temporarily unavailable for maintenance. Please try again shortly.");
+            }
+        }
+
+        // Record the sign-in. Paylalo-issued sessions never reach this method,
+        // so LastSeenAtUtc (written by SessionInvalidationMiddleware) is the
+        // issuer-agnostic activity signal; this one is a true login event.
+        var now = DateTime.UtcNow;
+        user.LastLoginAtUtc = now;
+        user.LastSeenAtUtc = now;
+        user.LastLoginIp = Truncate(ipAddress, 64);
+        await _context.SaveChangesAsync();
 
         // Unverified users are allowed in — the client routes them to a
         // verify-email screen and blocks org create/join until verified.
         var memberships = user.OrganizationMemberships.ToList();
-        var membership = memberships.FirstOrDefault();
+        // Sign the user back into the org they last used (if still a member),
+        // not just the first one they joined.
+        var membership = ResolveActiveMembership(user);
         var token = GenerateJwtToken(user, membership);
 
         // Build org list with member counts
@@ -135,6 +170,12 @@ public class AuthService : IAuthService
             .FirstOrDefault(m => m.OrganizationId == organizationId)
             ?? throw new UnauthorizedAccessException("You are not a member of this organization.");
 
+        // Remember the switch so a refresh (which re-resolves the active org
+        // server-side) stays on this org instead of the first membership.
+        user.CurrentOrganizationId = organizationId;
+        user.UpdatedAt = DateTime.UtcNow;
+        await _context.SaveChangesAsync();
+
         var token = GenerateJwtToken(user, membership);
 
         return new AuthResponse
@@ -153,8 +194,27 @@ public class AuthService : IAuthService
 
         if (user == null) return null;
 
-        var membership = user.OrganizationMemberships.FirstOrDefault();
+        // Resolve the ACTIVE org (the one the user last switched into), not just
+        // the first membership — otherwise /me reverts the UI to the first org
+        // joined on every refresh.
+        var membership = ResolveActiveMembership(user);
         return MapToDto(user, membership);
+    }
+
+    /// <summary>
+    /// The membership for the user's active organization: their persisted
+    /// <see cref="Models.User.CurrentOrganizationId"/> if it's still a valid
+    /// membership, otherwise the first membership as a safe default.
+    /// </summary>
+    private static OrganizationMember? ResolveActiveMembership(User user)
+    {
+        if (user.CurrentOrganizationId is int currentOrgId)
+        {
+            var current = user.OrganizationMemberships
+                .FirstOrDefault(m => m.OrganizationId == currentOrgId);
+            if (current != null) return current;
+        }
+        return user.OrganizationMemberships.FirstOrDefault();
     }
 
     public async Task ChangePassword(int userId, ChangePasswordRequest request)
@@ -275,6 +335,15 @@ public class AuthService : IAuthService
         return ex.InnerException is Npgsql.PostgresException pg && pg.SqlState == "23505";
     }
 
+    // Guards against a spoofed X-Forwarded-For overflowing the column and
+    // failing the whole login with a DB error.
+    private static string? Truncate(string? value, int maxLength)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var trimmed = value.Trim();
+        return trimmed.Length <= maxLength ? trimmed : trimmed[..maxLength];
+    }
+
     private static string GenerateVerificationToken()
     {
         var bytes = new byte[48];
@@ -291,15 +360,23 @@ public class AuthService : IAuthService
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSettings["Key"]!));
         var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
 
-        var claims = new[]
+        var claims = new List<Claim>
         {
             new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
             new Claim("OrganizationId", (membership?.OrganizationId ?? 0).ToString()),
-            new Claim("Role", (membership?.Role.ToString() ?? "Member")),
+            new Claim("Role", (membership?.Role.ToString()?.Trim() ?? "Member")),
             new Claim(ClaimTypes.Email, user.Email),
             new Claim(ClaimTypes.GivenName, user.FirstName),
             new Claim(ClaimTypes.Surname, user.LastName)
         };
+
+        // UI hint for the web client only. RequireSuperAdminAttribute always
+        // re-reads Users.IsSuperAdmin from the DB — this claim is never the
+        // authorization source, so a stale token can't grant access.
+        if (user.IsSuperAdmin)
+        {
+            claims.Add(new Claim("IsSuperAdmin", "true"));
+        }
 
         var token = new JwtSecurityToken(
             issuer: jwtSettings["Issuer"],
@@ -324,6 +401,7 @@ public class AuthService : IAuthService
             Role = membership?.Role.ToString() ?? "Member",
             OrganizationName = membership?.Organization?.Name,
             IsEmailVerified = user.IsEmailVerified,
+            IsSuperAdmin = user.IsSuperAdmin,
             CreatedAt = user.CreatedAt,
             UpdatedAt = user.UpdatedAt
         };

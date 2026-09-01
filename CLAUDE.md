@@ -31,6 +31,8 @@ ASP.NET Core 6 Web API, strictly layered: **Controller → Service → Repositor
 ### Multi-tenancy is a hard invariant
 Every domain row carries an `OrganizationId`. The `OrganizationId` is embedded in the JWT as a claim and **every repository query must filter by it**. There is no global row-level security — tenant isolation lives entirely in the query layer. When adding new endpoints/queries, always extract `orgId` from claims and filter.
 
+**One deliberate exception:** `Repositories/SuperAdminRepository.cs` does not filter by `OrganizationId` — the Super Admin space exists to monitor accounts and organizations *across* tenants. It is gated by `[RequireSuperAdmin]` and is scoped to accounts/organizations only (no business data). It carries a loud comment saying so. Do not "fix" it, and do not copy the pattern anywhere else.
+
 ### Auth / claims pipeline
 - JWT bearer auth (HS256), secret in `JwtSettings:Key`. Token carries `NameIdentifier` (userId), `OrganizationId`, `Role`, `Email`, `Name`.
 - `Program.cs` **clears `JwtSecurityTokenHandler.DefaultInbound/OutboundClaimTypeMap`** and sets `MapInboundClaims = false`. Do not re-enable claim mapping — it silently breaks `User.FindFirst(ClaimTypes.NameIdentifier)` and makes `GetUserId()`/`GetOrgId()` return `0`.
@@ -38,19 +40,29 @@ Every domain row carries an `OrganizationId`. The `OrganizationId` is embedded i
 - Two custom action filters layered on `[Authorize]`:
   - `[RequireOrganization]` — 403 if `OrganizationId` claim is missing/zero (user hasn't created or joined an org yet).
   - `[RequireAdmin]` — 403 if `Role` claim is not `Admin` or `CoAdmin`.
+  - `[RequireSuperAdmin]` — 403 if `Users.IsSuperAdmin` is false. Reads the **database, not the claim** (there are two token issuers, and tokens live 7 days). Deliberately does *not* imply `[RequireOrganization]`.
+- `Middleware/SessionInvalidationMiddleware.cs` runs between `UseAuthentication()` and `UseAuthorization()`. It 401s disabled/suspended accounts and tokens issued before `Users.SessionsInvalidAfterUtc`, 503s non-super-admins during maintenance, and refreshes `LastSeenAtUtc` (throttled to once per 15 min). Keep that ordering.
 - Org switching: when a user creates/joins an org, issue a **new JWT** with the updated `OrganizationId` — do not mutate the existing token client-side.
+
+### Super Admin space
+Platform-wide operator surface at `/api/super-admin` (API) and `/super-admin/*` (web). **Monitor and disable, never destroy:** the controller has 7 `GET` + 11 `POST` endpoints and **no `DELETE`/`PUT`/`PATCH`** — the absence of the verbs *is* the security control, not a convention. Do not add them, and do not add impersonation or user/org deletion (both explicitly declined). Super admins are seeded via `SuperAdmin:BootstrapEmails` (grant-only, runs every boot, never demotes). Full detail in `MobileCRM/SUPERADMIN_HANDOFF.md`.
 
 ### Database / EF Core
 - PostgreSQL via Npgsql, hosted on Supabase. The connection string in `Program.cs` is **appended with `;Command Timeout=60;Keepalive=60;No Reset On Close=true`** — this is required for the Supabase pooler (PgBouncer/Supavisor). Do not remove these; do not enable implicit prepared statements.
 - All entity configuration lives in `Data/AppDbContext.cs` via Fluent API (indexes, cascade behaviors, precision, unique constraints). Prefer editing this over data annotations on models when adding relationships or composite indexes.
 - Mixed key types by design: `User`, `Organization`, `Activity`, `Source`, `SalesStage` use `int` PKs; `Person`, `Opportunity`, `Itinerary`, `Task_Itinerary`, `Notification` use `Guid`. Match the existing convention when adding entities.
 - Historical column name: `Activity.OpportunityId` is mapped to column `DealId` (`HasColumnName("DealId")`) — older migrations used "Deal" terminology. Keep the mapping when touching this entity.
+- **`Activity` carries its own `OrganizationId`** (since 2026-08-12). `Activity.OpportunityId` is **nullable** — an activity can be logged against a contact that has no deal yet. Never scope activity queries by joining through `Opportunity` for the tenant key: that compiles fine but silently drops every contact-level row. Filter `Activity.OrganizationId` directly. `Activity.PersonId` is denormalized (stamped from the deal on deal activities) and a check constraint enforces that at least one of `DealId` / `PersonId` is set.
+- A deal's activity timeline is a **read-time union**: the deal's own activities plus the contact's deal-less ones (`ActivityRepository.GetByOpportunityIdAsync`). Contact activities are never re-parented or copied to a deal — that would misattribute history on the second deal for a contact and double-count in every aggregate. The same union is applied in `NotificationService` (NoActivity), `ClaudeService`, `WeeklyReportService` (inactive deals), `DashboardService.GetStaleDealsAsync`, and `OpportunityRepository.GetIdleOpenDealsForOwnersAsync` — keep them consistent.
+- KPI attainment (`ActivityKpiService.GetReportAsync`) deliberately does **not** join `Opportunity`; it keys off org + rep + type + Manila-month window, which is why contact-level activities are credited automatically.
 - `Task` entity is named `Task_Itinerary` in code to avoid colliding with `System.Threading.Tasks.Task`. DbSet is `TaskItineraries`.
 
 ### DI lifetimes
 Everything is `AddScoped` (see `Program.cs`). Two `HttpClient` factories are registered by name: `"Anthropic"` (Claude) and `"Gemini"`. Two `IHostedService` background workers run:
 - `WeeklyReportBackgroundService` — generates AI weekly reports via Gemini on the `WeeklyReport:DayOfWeek` / `HourUtc` schedule.
-- `ProspectAutoReassignService` — reassigns overdue prospects to the top seller.
+- `ConnectionCleanupService` — janitor that deletes revoked/expired cross-project connection rows after a retention window.
+
+There is **no automatic reassign/release of deals or contacts** — the old `ProspectAutoReassignService` / `ProspectAutoReleaseService` workers were removed (2026-06-10). Ownership only changes via the manual Reassign / Release / Claim endpoints. Do not reintroduce automatic ownership changes.
 
 ### External integrations
 - **Anthropic Claude** (`claude-sonnet-4-6`) — `ClaudeService` builds CRM-context prompts for summarize / draft-email / lead-score / chat.

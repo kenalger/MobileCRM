@@ -1,8 +1,14 @@
 # Auth Migration Handoff — Paylalo Coexistence
 
 **Date started:** 2026-05-25
-**Last updated:** 2026-05-25
+**Last updated:** 2026-06-24 (diagnosed forgot-password "email not sending" — root cause is a silent catch-all in the controller; no code changed yet)
 **Status:** ✅ Implemented — dual-issuer (coexistence) mode, production-safe to deploy.
+
+> **2026-06-02 cross-ref:** `ICurrentUser`-derived `UserId` / `OrganizationId` are now the basis for two new attribution filters in `DashboardService.GetMemberPerformanceAsync` (per-rep activity feed scopes to `SalesPersonId`; per-rep deal list excludes `ProspectReassignmentHistory.ToUserId == userId`). See `MEMBER_PERFORMANCE_HANDOFF.md`. No changes to the claims pipeline itself.
+
+> **2026-06-03 cross-ref:** Audited duplicate-email protection on the legacy `POST /api/auth/register` path. Four layers already in place (DTO validation, normalized in-service `AnyAsync` check, PG unique-index race guard via `SqlState 23505`, controller → HTTP 409 mapping). See the new **Registration guardrails (legacy issuer)** section below. No code changes this session.
+
+> **2026-06-24 cross-ref:** Investigated a report that forgot-password emails aren't arriving. The code path is wired correctly — the failure is invisible because the controller swallows every exception and reports success regardless. See the new **Forgot-password email — diagnosis (2026-06-24)** section below. No code changed yet; a logging fix is proposed but pending approval.
 
 ---
 
@@ -242,6 +248,23 @@ public interface ICurrentUser
 
 ---
 
+## Registration guardrails (legacy issuer)
+
+Only the legacy `POST /api/auth/register` path creates new `Users` rows in response to a user-supplied email; Paylalo-authenticated users come in through `ICurrentUser` auto-onboard (path C) and never touch this code. Duplicate emails on the legacy path are blocked at four layers:
+
+| Layer | Location | What it does |
+|---|---|---|
+| 1. DTO validation | `DTOs/RegisterRequest.cs:7-9` | `[Required] [EmailAddress]` rejects malformed / empty payloads before the service runs. |
+| 2. Service normalize + pre-check | `Services/AuthService.cs:26-41` | Trims + `ToLowerInvariant()` the email, throws `InvalidOperationException("Email is required.")` if empty, then `AnyAsync(u => u.Email.ToLower() == normalizedEmail)` — case-insensitive on the DB side so legacy mixed-case rows are also matched. Throws `"A user with this email already exists."` on a hit. |
+| 3. PG unique-index race guard | `Services/AuthService.cs:60-70`, `:273-276`; `Data/AppDbContext.cs:57` | `HasIndex(u => u.Email).IsUnique()` is the authoritative guarantee. If two requests slip through the `AnyAsync` window, the second `SaveChangesAsync` raises `DbUpdateException` with inner `Npgsql.PostgresException.SqlState == "23505"` (unique_violation); `IsUniqueViolation` catches it and re-throws the same `"already exists"` message. |
+| 4. Controller → HTTP 409 | `Controllers/AuthController.cs:32-35` | `catch (InvalidOperationException ex) when (ex.Message.Contains("already exists"))` returns `409 Conflict` with `{ message }` body. Any other `InvalidOperationException` (e.g. `"Email is required."`) falls through to the generic 500 handler — fine because DTO validation already covers that case before the service runs. |
+
+Search invariant: there is exactly one path that calls `_context.Users.Add(...)` for self-registration — `AuthService.Register`. Any future endpoint that inserts `Users` rows from external input must replicate steps 2–3 (normalize + `AnyAsync` + catch `23505`).
+
+> **Don't** weaken the `.ToLower()` comparison in step 2 to a plain `u.Email == normalizedEmail` "for index performance." PG's unique index on `Email` is case-sensitive, so any legacy row stored with mixed case would slip past the pre-check and only get caught by the 23505 path — which is functionally fine, but the explicit `ToLower()` is the safety net that produces a clean error before we waste a DB round-trip on the insert.
+
+---
+
 ## Test plan
 
 1. **Legacy unchanged**: log in as an existing prod user via the main form. All endpoints work. `SELECT "AuthSub" FROM "Users" WHERE "Email" = '<that-email>'` returns NULL — auto-link only happens on Paylalo login.
@@ -302,6 +325,55 @@ public interface ICurrentUser
 
 ---
 
+## Forgot-password email — diagnosis (2026-06-24)
+
+**Symptom:** users request a password reset, get a "code sent" response, but no email arrives.
+
+**Status:** root cause identified, **no code changed yet**. The proposed fix (add logging) is pending approval.
+
+### The path is wired correctly
+
+`POST /api/auth/forgot-password` (`Controllers/AuthController.cs:112`) → `AuthService.ForgotPasswordAsync` (`Services/AuthService.cs:178`) → `IEmailService.SendPasswordResetCodeAsync` → `EmailService.SendCodeEmailAsync` (`Services/EmailService.cs:98`, `:109`), which sends via Gmail SMTP (`smtp.gmail.com:587`, StartTls, app password in `SmtpSettings`).
+
+`IEmailService` is bound to `EmailService` only (`Program.cs:76`). `FirebaseEmailService` also implements `IEmailService` but is **not registered**, so it is dead for DI — every auth email (verification + reset) goes through the same Gmail SMTP code.
+
+### Why it fails silently — the actual bug
+
+`AuthController.cs:115-124` catches **every** exception and returns the same success body either way:
+
+```csharp
+try {
+    await _authService.ForgotPasswordAsync(request);
+    return Ok(new { message = "If an account ... a reset code has been sent." });
+}
+catch (Exception) {
+    // Always return success to prevent email enumeration
+    return Ok(new { message = "If an account ... a reset code has been sent." });
+}
+```
+
+The anti-enumeration intent is correct, but it **logs nothing**. When the SMTP send throws, the client sees "code sent," no email goes out, and there is no trace anywhere.
+
+Two things compound the illusion of success:
+- The reset code is written to the DB (`AuthService.cs:190-192`) **before** the email send, so the row updates even when the email never goes out.
+- `ForgotPasswordAsync` returns silently for unknown emails (`AuthService.cs:181-185`). The lookup is case-insensitive (`ToLower()`), so case isn't the issue, but a non-existent address also yields "success" with no mail.
+
+### Most likely real cause (code is sound, so `SendAsync` is throwing)
+
+1. **Gmail app password invalid/revoked** — Gmail silently invalidates app passwords when the account password changes or 2FA is reset → `AuthenticateAsync` throws. (A 16-char password is present in `appsettings.json`, so it's configured, just possibly stale.)
+2. **Outbound SMTP (port 587 / StartTls) blocked** from the production host.
+3. **Gmail rate-limiting / suspicious-sign-in block** on the sender account.
+
+### Triage shortcut
+
+`SendEmailVerificationAsync` uses **identical** SMTP code. So: **do new-signup verification emails arrive?** If no → Gmail creds/connection problem (affects everything). If yes → SMTP works and we need the actual exception text.
+
+### Proposed fix (pending)
+
+Inject `ILogger` into `AuthService` (or the controller catch) and `_logger.LogError(ex, ...)` the swallowed exception, keeping the response body generic for enumeration safety. One forgot-password attempt then reveals the precise failure (auth failure vs. connection timeout vs. block) in the logs.
+
+---
+
 ## Build / typecheck status (as of last commit)
 
 - `.NET dotnet build`: **0 errors**, 13 pre-existing warnings (all unrelated to auth)
@@ -326,3 +398,5 @@ public interface ICurrentUser
   - Mobile: same split — legacy `login` to `/api/auth/login`, NEW `loginWithPaylalo` for the new button. `api-client` token resolution updated.
   - Mobile login form: "OR" divider + "Continue with Paylalo" button added below main Log In.
   - All builds clean; production deployment is now safe.
+- 2026-06-03 — Audited duplicate-email protection on `POST /api/auth/register`. Four layers confirmed in place (DTO validation, service normalize + `AnyAsync` pre-check, PG unique-index `SqlState 23505` race guard, controller 409 mapping). No code changed; added the **Registration guardrails (legacy issuer)** section to make the contract explicit for future readers and warn against weakening the case-insensitive pre-check.
+- 2026-06-24 — Investigated forgot-password "no email" report. Traced the full path (controller → `AuthService.ForgotPasswordAsync` → `EmailService` Gmail SMTP); confirmed `IEmailService` resolves to `EmailService` only (`FirebaseEmailService` is unregistered/dead). Root cause: `AuthController.cs:115-124` swallows all exceptions and returns success without logging, so an SMTP send failure (most likely a stale/revoked Gmail app password) is invisible. No code changed; added the **Forgot-password email — diagnosis (2026-06-24)** section and proposed an `ILogger` fix (pending approval).

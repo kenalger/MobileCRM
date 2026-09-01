@@ -22,8 +22,11 @@ public class Person
     [Required, MaxLength(100)]
     public string LastName { get; set; } = string.Empty;
 
-    [Required, MaxLength(256)]
-    public string Email { get; set; } = string.Empty;
+    // Nullable since 2026-06-22 (Skills/meta.md): a Messenger lead auto-created
+    // from a Page conversation usually has no email yet. Existing UI flows
+    // still supply one.
+    [MaxLength(256)]
+    public string? Email { get; set; }
 
     [MaxLength(30)]
     public string? Phone { get; set; }
@@ -32,6 +35,19 @@ public class Person
     public string? CompanyName { get; set; }
 
     public int? SourceId { get; set; }
+
+    // Facebook/Messenger PSID (page-scoped sender id) for contacts auto-created
+    // from the Meta integration. Nullable — only Messenger-sourced contacts have
+    // it. Used to dedupe returning customers: a repeat chat from the same PSID
+    // reuses this contact instead of creating a duplicate. See META_HANDOFF.md.
+    [MaxLength(64)]
+    public string? FacebookId { get; set; }
+
+    // Free-text notes about the contact (context, preferences, next steps).
+    // Nullable/optional; surfaced on the contact detail record alongside the
+    // activity timeline and linked deals.
+    [MaxLength(4000)]
+    public string? Notes { get; set; }
 
     public bool IsActive { get; set; } = true;
 

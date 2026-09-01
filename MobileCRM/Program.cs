@@ -7,6 +7,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Tokens;
 using MobileCRM.Data;
+using MobileCRM.Middleware;
 using MobileCRM.Repositories;
 using MobileCRM.Services;
 
@@ -29,8 +30,21 @@ var connectionString = builder.Configuration.GetConnectionString("DefaultConnect
     + ";Command Timeout=60;Keepalive=60;No Reset On Close=true";
 
 builder.Services.AddDbContext<AppDbContext>(options =>
+{
     options.UseNpgsql(connectionString,
-        npgsqlOptions => npgsqlOptions.EnableRetryOnFailure()));
+        npgsqlOptions => npgsqlOptions.EnableRetryOnFailure());
+    if (builder.Environment.IsDevelopment())
+    {
+        // Dev-only — log every SQL statement EF emits including parameter
+        // values, and surface the actual offending value when EF blows up
+        // on a save. Both are gated on IsDevelopment so production stays
+        // quiet and never leaks PII into logs.
+        options.EnableSensitiveDataLogging();
+        options.EnableDetailedErrors();
+        options.LogTo(Console.WriteLine,
+            new[] { Microsoft.EntityFrameworkCore.Diagnostics.RelationalEventId.CommandExecuted });
+    }
+});
 
 // Repositories
 builder.Services.AddScoped<IPersonRepository, PersonRepository>();
@@ -63,6 +77,13 @@ builder.Services.AddScoped<ICurrentUser, CurrentUser>();
 builder.Services.AddScoped<IEmailService, EmailService>();
 builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<IAccountService, AccountService>();
+// Platform-wide Super Admin space (monitoring + account suspension only).
+builder.Services.AddScoped<ISuperAdminService, SuperAdminService>();
+builder.Services.AddScoped<ISuperAdminRepository, SuperAdminRepository>();
+// Singletons: the background workers that report heartbeats are singletons,
+// and the maintenance flag is process-wide state consulted on every request.
+builder.Services.AddSingleton<IJobHeartbeatService, JobHeartbeatService>();
+builder.Services.AddSingleton<IMaintenanceState, MaintenanceStateCache>();
 builder.Services.AddScoped<IOpportunityService, OpportunityService>();
 builder.Services.AddScoped<IPeopleService, PeopleService>();
 builder.Services.AddScoped<IOrganizationService, OrganizationService>();
@@ -82,8 +103,94 @@ builder.Services.AddScoped<IOneSignalPushService, OneSignalPushService>();
 builder.Services.AddHttpClient(); // used by ExpoPushService
 builder.Services.AddScoped<IExpoPushService, ExpoPushService>();
 builder.Services.AddScoped<IDevicePushTokenRepository, DevicePushTokenRepository>();
+
+// Cross-project organization connections (CRM ↔ PDMS bridge).
+// DataProtection encrypts outbound API keys at rest. Keys persist under the
+// default ASP.NET Core DataProtection key ring (per-machine on Windows).
+builder.Services.AddDataProtection();
+builder.Services.AddScoped<MobileCRM.Repositories.IConnectionRepository, MobileCRM.Repositories.ConnectionRepository>();
+builder.Services.AddScoped<MobileCRM.Services.Connections.IConnectionCrypto, MobileCRM.Services.Connections.ConnectionCrypto>();
+builder.Services.AddScoped<MobileCRM.Services.Connections.IConnectionService, MobileCRM.Services.Connections.ConnectionService>();
+builder.Services.AddScoped<MobileCRM.Services.Connections.IRemoteConnectionClient, MobileCRM.Services.Connections.RemoteConnectionClient>();
+// Inventory snapshot (PDMS → CRM via /api/connections/ingest with kind=inventory.snapshot).
+builder.Services.AddScoped<MobileCRM.Repositories.IInventoryRepository, MobileCRM.Repositories.InventoryRepository>();
+builder.Services.AddScoped<MobileCRM.Services.Inventory.IInventoryService, MobileCRM.Services.Inventory.InventoryService>();
+
+// Realty reservations (deal → reservation conversion, REALTY orgs only).
+builder.Services.AddScoped<MobileCRM.Repositories.IReservationRepository, MobileCRM.Repositories.ReservationRepository>();
+builder.Services.AddScoped<MobileCRM.Services.Reservations.IReservationService, MobileCRM.Services.Reservations.ReservationService>();
+
+// General Trading ERP sales-order bridge (GENERAL orgs only). Talks to the ERP's
+// Supabase project over HTTPS/PostgREST with a stored service_role key (encrypted
+// via IConnectionCrypto). No pairing handshake. See Skills/generaltradingsalesorder.md.
+builder.Services.AddHttpClient("TradingErp", client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(30);
+    client.DefaultRequestHeaders.UserAgent.ParseAdd("MobileCRM-Trading/1.0");
+});
+builder.Services.AddScoped<MobileCRM.Services.Trading.ITradingErpService, MobileCRM.Services.Trading.TradingErpService>();
+builder.Services.AddScoped<MobileCRM.Services.Trading.ITradingSoStatusService, MobileCRM.Services.Trading.TradingSoStatusService>();
+// CRM contact ↔ ERP customer links — the source of truth for the SO customer (Skills/contactcustomerlink.md).
+builder.Services.AddScoped<MobileCRM.Repositories.ITradingCustomerLinkRepository, MobileCRM.Repositories.TradingCustomerLinkRepository>();
+
+// Meta (Facebook Page) integration — Messenger lead ingestion (Skills/meta.md).
+// Reuses IConnectionCrypto (registered above) for token/app-secret encryption.
+builder.Services.AddScoped<MobileCRM.Repositories.IMetaRepository, MobileCRM.Repositories.MetaRepository>();
+builder.Services.AddScoped<MobileCRM.Services.Meta.IMetaService, MobileCRM.Services.Meta.MetaService>();
+builder.Services.AddScoped<MobileCRM.Services.Meta.IMetaLeadService, MobileCRM.Services.Meta.MetaLeadService>();
+// Graph-API conversation reader (pull path) + optional background poller.
+// Reuses the idempotent IMetaLeadService pipeline. The poller is opt-in via
+// Meta:Sync:Enabled; on-demand sync is always available on the controller.
+builder.Services.AddScoped<MobileCRM.Services.Meta.IMetaGraphReader, MobileCRM.Services.Meta.MetaGraphReader>();
+// Auto-reply bot (pull-based, opt-in via Meta:AutoReply:Enabled). Sends the
+// lead-form prompt / FAQ answers / confirmation from inside the sync poll —
+// no webhook. Stops on human takeover. See Skills/metaautoreply.md.
+builder.Services.AddScoped<MobileCRM.Services.Meta.IMetaSendService, MobileCRM.Services.Meta.MetaSendService>();
+builder.Services.AddScoped<MobileCRM.Services.Meta.IMetaAutoReplyService, MobileCRM.Services.Meta.MetaAutoReplyService>();
+builder.Services.AddHttpClient("Meta", client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(30);
+    client.DefaultRequestHeaders.UserAgent.ParseAdd("MobileCRM-Meta/1.0");
+});
+builder.Services.AddHostedService<MobileCRM.Services.Meta.MetaSyncBackgroundService>();
+// Named HttpClient used by RemoteConnectionClient — tuned for short-lived
+// cross-project calls (15s ceiling, no retries — we surface failures to the UI).
+builder.Services.AddHttpClient("Connections", client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(15);
+    client.DefaultRequestHeaders.UserAgent.ParseAdd("MobileCRM-Connections/1.0");
+});
+
 builder.Services.AddHttpClient("Anthropic");
 builder.Services.AddScoped<IClaudeService, ClaudeService>();
+
+// Google Chat deal notifications — DMs a deal's owner a link when the deal
+// becomes theirs. No-ops until a bot service-account key is present + enabled
+// (GoogleChat:* config). Self-service opt-in via /api/google-chat.
+// See Skills/googlechatdealnotifications.md.
+builder.Services.AddHttpClient("GoogleChat", client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(15);
+    client.DefaultRequestHeaders.UserAgent.ParseAdd("MobileCRM-GoogleChat/1.0");
+});
+builder.Services.AddScoped<MobileCRM.Services.GoogleChat.IGoogleChatService, MobileCRM.Services.GoogleChat.GoogleChatService>();
+// Incoming-webhook notifier (path ①, the chosen path): posts a new-lead card to
+// a team space webhook when a Messenger lead is saved — no bot/service account.
+// No-ops until GoogleChat:WebhookUrl is set. See Skills/googlechatdealnotifications.md.
+builder.Services.AddScoped<MobileCRM.Services.GoogleChat.IGoogleChatWebhookNotifier, MobileCRM.Services.GoogleChat.GoogleChatWebhookNotifier>();
+
+// Daily idle-lead digest: DMs each opted-in rep their stale open deals at
+// IdleLeadDigest:HourUtc (default 02:00 UTC = 10:00 PHT) via the bot DM channel.
+// No-ops until the Google Chat bot is enabled + IdleLeadDigest:Enabled=true.
+builder.Services.AddScoped<IIdleLeadDigestService, IdleLeadDigestService>();
+builder.Services.AddHostedService<IdleLeadDigestBackgroundService>();
+
+// Daily new-contacts-&-deals digest: DMs each opted-in rep the leads created in
+// the last NewLeadsDigest:LookbackHours at NewLeadsDigest:HourUtc (default 02:00
+// UTC = 10:00 PHT) via the bot DM channel. No-ops until the Google Chat bot is
+// enabled + NewLeadsDigest:Enabled=true.
+builder.Services.AddScoped<INewLeadsDailyDigestService, NewLeadsDailyDigestService>();
+builder.Services.AddHostedService<NewLeadsDailyDigestBackgroundService>();
 
 // Gemini + Weekly Reports
 builder.Services.AddHttpClient("Gemini");
@@ -91,8 +198,17 @@ builder.Services.AddScoped<IGeminiService, GeminiService>();
 builder.Services.AddScoped<IWeeklyReportService, WeeklyReportService>();
 builder.Services.AddHostedService<WeeklyReportBackgroundService>();
 
-// Auto-reassign overdue prospects to top seller
-builder.Services.AddHostedService<ProspectAutoReassignService>();
+// Janitor for dead cross-project connections: deletes revoked/expired rows
+// older than 7 days (configurable via ConnectionCleanup:RetentionDays).
+// Pairs with the PDMS-side pg_cron job in migration
+// 0016_pdms_connections_cleanup.
+builder.Services.AddHostedService<MobileCRM.Services.Connections.ConnectionCleanupService>();
+
+// Reads back the status of sales orders pushed to the General Trading ERP and
+// notifies the deal owner when one is approved. NOTIFY ONLY — it never changes a
+// deal to Won; a human confirms. OFF by default (TradingSoStatus:Enabled) until
+// DataProtection persists its key ring. See TRADING_SO_STATUS_HANDOFF.md.
+builder.Services.AddHostedService<MobileCRM.Services.Trading.TradingSoStatusBackgroundService>();
 
 // JWT Authentication — DUAL ISSUER. The API accepts tokens from two
 // identity providers simultaneously so production users keep working
@@ -180,6 +296,10 @@ builder.Services.AddAuthentication(options =>
 
 builder.Services.AddHttpContextAccessor();
 
+// Backs SessionInvalidationMiddleware's per-user disabled/cutoff lookup so the
+// kill switch doesn't cost a DB round-trip on every authenticated request.
+builder.Services.AddMemoryCache();
+
 // CORS — allow React Native dev access
 builder.Services.AddCors(options =>
 {
@@ -256,6 +376,58 @@ using (var scope = app.Services.CreateScope())
         }
         await db.SaveChangesAsync();
     }
+
+    // Bootstrap platform super admins from configuration. Runs every boot, so
+    // it is idempotent and self-healing: if the account is created after this
+    // deploy, the next restart promotes it. (Seeding inside the migration
+    // instead would be a permanent no-op when the row doesn't exist yet.)
+    //
+    // GRANT-ONLY BY DESIGN. Removing an email from the list does not demote
+    // anyone — revoke with a deliberate UPDATE. This keeps a config typo from
+    // silently locking you out of your own admin space.
+    var bootstrapEmails = builder.Configuration
+        .GetSection("SuperAdmin:BootstrapEmails")
+        .Get<string[]>() ?? Array.Empty<string>();
+    var normalizedBootstrapEmails = bootstrapEmails
+        .Where(e => !string.IsNullOrWhiteSpace(e))
+        .Select(e => e.Trim().ToLowerInvariant())
+        .ToList();
+    if (normalizedBootstrapEmails.Count > 0)
+    {
+        var startupLogger = scope.ServiceProvider
+            .GetRequiredService<ILoggerFactory>()
+            .CreateLogger("Startup");
+
+        var toPromote = await db.Users
+            .Where(u => !u.IsSuperAdmin && normalizedBootstrapEmails.Contains(u.Email.ToLower()))
+            .ToListAsync();
+
+        foreach (var u in toPromote)
+        {
+            u.IsSuperAdmin = true;
+            u.UpdatedAt = DateTime.UtcNow;
+            startupLogger.LogInformation("Promoted {Email} to Super Admin (bootstrap).", u.Email);
+        }
+
+        if (toPromote.Count > 0)
+        {
+            await db.SaveChangesAsync();
+        }
+
+        // Flag configured emails that have no account yet — otherwise the
+        // absence is silent and looks like the gate is broken.
+        var existing = await db.Users
+            .Where(u => normalizedBootstrapEmails.Contains(u.Email.ToLower()))
+            .Select(u => u.Email.ToLower())
+            .ToListAsync();
+        foreach (var missing in normalizedBootstrapEmails.Except(existing))
+        {
+            startupLogger.LogWarning(
+                "SuperAdmin:BootstrapEmails lists {Email}, but no user account exists with that email yet. " +
+                "It will be promoted automatically on the next restart after the account is created.",
+                missing);
+        }
+    }
 }
 
 app.UseCors("AllowAll");
@@ -269,16 +441,47 @@ app.UseExceptionHandler(errorApp =>
         var logger = context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("GlobalExceptionHandler");
         logger.LogError(exception, "Unhandled exception on {Method} {Path}", context.Request.Method, context.Request.Path);
 
+        // Flatten the inner-exception chain so the response message is the
+        // bottom-most cause (the actual Postgres / DB error), not just the
+        // generic EF "An error occurred while saving the entity changes."
+        // wrapper. The full chain still goes to the dev-only `detail` field.
+        var leaf = exception;
+        while (leaf?.InnerException is not null) leaf = leaf.InnerException;
+
+        // For optimistic-concurrency exceptions, list the offending entity
+        // types so we can pinpoint which child table is the source.
+        string? offendingEntities = null;
+        if (exception is Microsoft.EntityFrameworkCore.DbUpdateConcurrencyException dbcEx)
+        {
+            offendingEntities = string.Join(", ", dbcEx.Entries
+                .Select(e => $"{e.Entity.GetType().Name}[{e.State}]"));
+        }
+
         context.Response.StatusCode = 500;
         context.Response.ContentType = "application/json";
         var body = app.Environment.IsDevelopment()
-            ? new { message = exception?.Message, detail = exception?.ToString() }
+            ? new
+              {
+                  message = leaf?.Message ?? exception?.Message,
+                  outerMessage = exception?.Message,
+                  innerType = leaf?.GetType().FullName,
+                  offendingEntities,
+                  detail = exception?.ToString(),
+              }
             : (object)new { message = "An unexpected error occurred." };
         await context.Response.WriteAsync(System.Text.Json.JsonSerializer.Serialize(body));
     });
 });
 
 app.UseAuthentication();
+
+// Kill switch for disabled/suspended accounts. Must sit after
+// UseAuthentication (needs the principal) and before UseAuthorization so a
+// suspended caller never reaches an authorized endpoint. Closes the gap where
+// a legacy-issued JWT stayed valid for its full 7-day lifetime after the
+// account was disabled.
+app.UseMiddleware<SessionInvalidationMiddleware>();
+
 app.UseAuthorization();
 
 // Resolve the local CRM user (load OrganizationId/Role from DB) once per

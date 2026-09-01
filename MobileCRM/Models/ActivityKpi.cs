@@ -10,7 +10,9 @@ namespace MobileCRM.Models
         // Legacy string column (kept for backward compat; DB column name is "ActivityType").
         // New rows always also set ActivityTypeId so that renaming an ActivityType
         // propagates to KPI displays without having to mass-update legacy rows.
-        [Required, MaxLength(20)]
+        // Length matches ActivityType.Name (100) so any org-defined type name
+        // can be copied here without overflowing the column.
+        [Required, MaxLength(100)]
         [Column("ActivityType")]
         public string ActivityTypeName { get; set; } = string.Empty;
 

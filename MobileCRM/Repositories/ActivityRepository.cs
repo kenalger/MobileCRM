@@ -20,21 +20,66 @@ public class ActivityRepository : IActivityRepository
         return activity;
     }
 
+    /// <summary>
+    /// Activities shown on a deal = the deal's own activities UNION the
+    /// contact's pre-deal activities (those with no deal of their own).
+    /// This is how a contact's history "syncs" to a deal created later: it is
+    /// a read-time union, not a re-parenting write, so the same pre-deal
+    /// history correctly appears on every deal for that contact and no row is
+    /// ever counted twice in an aggregate.
+    /// </summary>
     public async Task<(List<Activity> Items, int TotalCount)> GetByOpportunityIdAsync(
-        Guid opportunityId, int page, int pageSize)
+        Guid opportunityId, int organizationId, Guid? personId, int page, int pageSize, int? salesPersonId = null)
     {
         var query = _context.Activities
-            .Where(a => a.OpportunityId == opportunityId);
+            .Where(a => a.OrganizationId == organizationId)
+            .Where(a => a.OpportunityId == opportunityId
+                || (personId != null && a.OpportunityId == null && a.PersonId == personId));
 
+        // Scope to a single rep when requested. Used by the team-performance
+        // modal so a reassigned deal only surfaces activities the *current*
+        // owner logged, not the deal's full cross-rep history.
+        if (salesPersonId.HasValue)
+            query = query.Where(a => a.SalesPersonId == salesPersonId.Value);
+
+        return await PageAsync(query, page, pageSize);
+    }
+
+    /// <summary>
+    /// A contact's full timeline — pre-deal activities plus everything logged
+    /// against any of that contact's deals (deal activities carry PersonId,
+    /// stamped at write time).
+    /// </summary>
+    public async Task<(List<Activity> Items, int TotalCount)> GetByPersonIdAsync(
+        Guid personId, int organizationId, int page, int pageSize, int? salesPersonId = null)
+    {
+        var query = _context.Activities
+            .Where(a => a.OrganizationId == organizationId && a.PersonId == personId);
+
+        if (salesPersonId.HasValue)
+            query = query.Where(a => a.SalesPersonId == salesPersonId.Value);
+
+        return await PageAsync(query, page, pageSize);
+    }
+
+    /// <summary>
+    /// Real SQL OFFSET/LIMIT. (The previous in-memory paging here carried a
+    /// comment about SQL Server 2008 not supporting OFFSET...FETCH — this
+    /// project has been on PostgreSQL for a long time, and the deal view now
+    /// unions in the contact's history, so materializing everything is worse.)
+    /// </summary>
+    private static async Task<(List<Activity> Items, int TotalCount)> PageAsync(
+        IQueryable<Activity> query, int page, int pageSize)
+    {
         var totalCount = await query.CountAsync();
 
-        // Use in-memory pagination — SQL Server 2008 does not support OFFSET...FETCH
-        var ordered = await query
+        var items = await query
             .Include(a => a.ActivityType)
             .Include(a => a.Attachments)
             .OrderByDescending(a => a.Timestamp)
+            .Skip((page - 1) * pageSize)
+            .Take(pageSize)
             .ToListAsync();
-        var items = ordered.Skip((page - 1) * pageSize).Take(pageSize).ToList();
 
         return (items, totalCount);
     }
@@ -58,12 +103,14 @@ public class ActivityRepository : IActivityRepository
     /// Runs a single SQL query:
     ///   SELECT a.Type, COUNT(*)
     ///   FROM Activities a
-    ///   INNER JOIN Opportunities o ON a.OpportunityId = o.Id
-    ///   WHERE o.OrganizationId = @orgId
+    ///   WHERE a.OrganizationId = @orgId
     ///     AND (@from IS NULL OR a.Timestamp >= @from)
     ///     AND (@to   IS NULL OR a.Timestamp &lt;  @to)
     ///   GROUP BY a.Type
-    /// Scales with the existing Activities.OpportunityId + Opportunities.OrganizationId indexes.
+    /// Filters on Activity.OrganizationId directly — this used to INNER JOIN
+    /// Opportunities for the tenant key, which would silently drop every
+    /// contact-level (deal-less) activity. Scales with the
+    /// (OrganizationId, Timestamp) index.
     /// </summary>
     public async Task<Dictionary<string, int>> GetTypeCountsForOrganizationAsync(
         int organizationId, DateTime? from, DateTime? to)
@@ -73,10 +120,9 @@ public class ActivityRepository : IActivityRepository
         // future rows are dynamic per organization-defined type.
         var query =
             from a in _context.Activities
-            join o in _context.Opportunities on a.OpportunityId equals o.Id
             join at in _context.ActivityTypes on a.ActivityTypeId equals at.Id into atGroup
             from at in atGroup.DefaultIfEmpty()
-            where o.OrganizationId == organizationId
+            where a.OrganizationId == organizationId
             select new { TypeName = at != null ? at.Name : a.Type, a.Timestamp };
 
         if (from.HasValue) query = query.Where(x => x.Timestamp >= from.Value);

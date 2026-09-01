@@ -35,7 +35,11 @@ public class MemberRecentActivity
     public string? ActivityTypeCategory { get; set; }
     public string? Subject { get; set; }
     public DateTime Timestamp { get; set; }
-    public Guid OpportunityId { get; set; }
+
+    // Nullable: a contact-level activity (logged before the contact had any
+    // deal) has no opportunity. OpportunityName is null in that case and the
+    // row is identified by PersonName instead.
+    public Guid? OpportunityId { get; set; }
     public string? OpportunityName { get; set; }
     public string? PersonName { get; set; }
     public string? PersonCompanyName { get; set; }

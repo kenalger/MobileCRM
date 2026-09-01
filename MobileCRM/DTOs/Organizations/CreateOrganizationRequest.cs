@@ -8,14 +8,11 @@ public class CreateOrganizationRequest
     [MaxLength(200)]
     public string Name { get; set; } = string.Empty;
 
-    /// <summary>"Realty" (single item per opportunity) or "Trading" (multiple items).</summary>
-    [MaxLength(20)]
-    public string BusinessType { get; set; } = "Trading";
-
     /// <summary>
     /// Top-level organization classification. Required at creation time so
     /// every new org enters the system with an intentional value. Accepted:
-    /// "GENERAL" or "REALTY" (case-insensitive on the wire, persisted upper).
+    /// "GENERAL", "REALTY", or "MANUFACTURING" (case-insensitive on the wire,
+    /// persisted upper). Drives feature modules + the per-opportunity item rule.
     /// </summary>
     [Required]
     [MaxLength(20)]

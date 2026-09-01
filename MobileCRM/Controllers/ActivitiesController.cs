@@ -25,12 +25,13 @@ public class ActivitiesController : ControllerBase
     public async Task<IActionResult> GetByOpportunityId(
         Guid opportunityId,
         [FromQuery] int page = 1,
-        [FromQuery] int pageSize = 20)
+        [FromQuery] int pageSize = 20,
+        [FromQuery] int? salesPersonId = null)
     {
         if (page < 1) page = 1;
         if (pageSize < 1 || pageSize > 100) pageSize = 20;
 
-        var result = await _activityService.GetByOpportunityIdAsync(opportunityId, GetOrgId(), page, pageSize);
+        var result = await _activityService.GetByOpportunityIdAsync(opportunityId, GetOrgId(), page, pageSize, salesPersonId);
         if (result == null) return NotFound();
         return Ok(result);
     }

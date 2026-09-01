@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using MobileCRM.Data;
 using MobileCRM.DTOs.Activities;
 using MobileCRM.DTOs.Common;
@@ -40,6 +41,74 @@ public class ActivityService : IActivityService
             throw new InvalidOperationException(
                 $"This deal is already marked as {opportunity.Status}. Activities can no longer be added to a closed deal.");
 
+        // PersonId is stamped from the deal so a contact's timeline can be read
+        // without joining through Opportunity.
+        var activity = await BuildAndSaveAsync(
+            request, salesPersonId, organizationId,
+            opportunityId: opportunityId, personId: opportunity.PersonId);
+
+        // ── History: ActivityAdded ──
+        // Recorded against the deal so "Movement of Sales Representative" reflects
+        // every interaction the rep logs against any opportunity. Contact-level
+        // activities have no deal to hang history off, so they are absent from
+        // that feed by design — see CreateForPersonAsync.
+        _context.OpportunityHistories.Add(new OpportunityHistory
+        {
+            Id = Guid.NewGuid(),
+            OpportunityId = opportunityId,
+            OrganizationId = organizationId,
+            Type = "ActivityAdded",
+            OldValue = null,
+            NewValue = activity.Type,
+            ChangedByUserId = salesPersonId == 0 ? null : salesPersonId,
+            CreatedAtUtc = DateTime.UtcNow,
+        });
+        await _context.SaveChangesAsync();
+
+        return MapToResponse(activity);
+    }
+
+    /// <summary>
+    /// Logs an activity against a contact that has no deal yet. The row carries
+    /// PersonId with a NULL OpportunityId; it counts toward the rep's activity
+    /// KPI immediately (KPI attainment keys off SalesPersonId + type + window,
+    /// not off the deal) and surfaces automatically on any deal later created
+    /// for this contact via the read-time union in
+    /// ActivityRepository.GetByOpportunityIdAsync.
+    /// </summary>
+    public async Task<ActivityResponse> CreateForPersonAsync(
+        Guid personId, CreateActivityRequest request, int salesPersonId, int organizationId)
+    {
+        var person = await _context.Persons
+            .FirstOrDefaultAsync(p => p.Id == personId && p.OrganizationId == organizationId);
+        if (person == null)
+            throw new InvalidOperationException("Contact not found.");
+
+        if (!person.IsActive)
+            throw new InvalidOperationException(
+                "This contact is inactive. Activities can no longer be added to it.");
+
+        // Deliberately NOT written to OpportunityHistory — that table's
+        // OpportunityId is a non-null FK, and there is no deal here.
+        var activity = await BuildAndSaveAsync(
+            request, salesPersonId, organizationId,
+            opportunityId: null, personId: personId);
+
+        return MapToResponse(activity);
+    }
+
+    /// <summary>
+    /// Shared write path for both entry points: resolves + validates the
+    /// ActivityType against the org catalog, keeps the legacy Type string in
+    /// sync, and persists.
+    /// </summary>
+    private async Task<Activity> BuildAndSaveAsync(
+        CreateActivityRequest request,
+        int salesPersonId,
+        int organizationId,
+        Guid? opportunityId,
+        Guid? personId)
+    {
         // Resolve ActivityType — either by id (preferred) or by legacy Type string.
         ActivityType? activityType = null;
         if (request.ActivityTypeId.HasValue)
@@ -70,7 +139,9 @@ public class ActivityService : IActivityService
         var activity = new Activity
         {
             SalesPersonId = salesPersonId,
+            OrganizationId = organizationId,
             OpportunityId = opportunityId,
+            PersonId = personId,
             ActivityTypeId = activityType?.Id,
             Type = resolvedTypeName.Length > 20 ? resolvedTypeName.Substring(0, 20) : resolvedTypeName,
             Subject = subject,
@@ -80,33 +151,37 @@ public class ActivityService : IActivityService
 
         await _activityRepo.CreateAsync(activity);
         if (activityType != null) activity.ActivityType = activityType;
-
-        // ── History: ActivityAdded ──
-        // Recorded against the deal so "Movement of Sales Representative" reflects
-        // every interaction the rep logs against any opportunity.
-        _context.OpportunityHistories.Add(new OpportunityHistory
-        {
-            Id = Guid.NewGuid(),
-            OpportunityId = opportunityId,
-            OrganizationId = organizationId,
-            Type = "ActivityAdded",
-            OldValue = null,
-            NewValue = activity.Type,
-            ChangedByUserId = salesPersonId == 0 ? null : salesPersonId,
-            CreatedAtUtc = DateTime.UtcNow,
-        });
-        await _context.SaveChangesAsync();
-
-        return MapToResponse(activity);
+        return activity;
     }
 
     public async Task<PagedResponse<ActivityResponse>?> GetByOpportunityIdAsync(
-        Guid opportunityId, int organizationId, int page, int pageSize)
+        Guid opportunityId, int organizationId, int page, int pageSize, int? salesPersonId = null)
     {
         var opportunity = await _opportunityRepo.GetByIdAsync(opportunityId, organizationId);
         if (opportunity == null) return null;
 
-        var (items, totalCount) = await _activityRepo.GetByOpportunityIdAsync(opportunityId, page, pageSize);
+        // Passing the deal's PersonId pulls in the contact's pre-deal history.
+        var (items, totalCount) = await _activityRepo.GetByOpportunityIdAsync(
+            opportunityId, organizationId, opportunity.PersonId, page, pageSize, salesPersonId);
+
+        return new PagedResponse<ActivityResponse>
+        {
+            Items = items.Select(MapToResponse).ToList(),
+            Page = page,
+            PageSize = pageSize,
+            TotalCount = totalCount
+        };
+    }
+
+    public async Task<PagedResponse<ActivityResponse>?> GetByPersonIdAsync(
+        Guid personId, int organizationId, int page, int pageSize, int? salesPersonId = null)
+    {
+        var exists = await _context.Persons
+            .AnyAsync(p => p.Id == personId && p.OrganizationId == organizationId);
+        if (!exists) return null;
+
+        var (items, totalCount) = await _activityRepo.GetByPersonIdAsync(
+            personId, organizationId, page, pageSize, salesPersonId);
 
         return new PagedResponse<ActivityResponse>
         {
@@ -162,6 +237,42 @@ public class ActivityService : IActivityService
         var activity = await _activityRepo.GetByIdAsync(activityId);
         if (activity == null || activity.OpportunityId != opportunityId)
             throw new InvalidOperationException("Activity not found for this opportunity.");
+
+        return await StoreAttachmentAsync(
+            activity, content, fileName, contentType, fileSize, uploadedBy, organizationId, cancellationToken);
+    }
+
+    public async Task<ActivityAttachmentResponse> AttachFileToActivityAsync(
+        int activityId,
+        Stream content,
+        string fileName,
+        string contentType,
+        long fileSize,
+        int uploadedBy,
+        int organizationId,
+        CancellationToken cancellationToken = default)
+    {
+        // Tenant seam for activities reached without a deal: Activity carries
+        // its own OrganizationId now, so it is checked directly.
+        var activity = await _activityRepo.GetByIdAsync(activityId);
+        if (activity == null || activity.OrganizationId != organizationId)
+            throw new InvalidOperationException("Activity not found.");
+
+        return await StoreAttachmentAsync(
+            activity, content, fileName, contentType, fileSize, uploadedBy, organizationId, cancellationToken);
+    }
+
+    private async Task<ActivityAttachmentResponse> StoreAttachmentAsync(
+        Activity activity,
+        Stream content,
+        string fileName,
+        string contentType,
+        long fileSize,
+        int uploadedBy,
+        int organizationId,
+        CancellationToken cancellationToken)
+    {
+        var activityId = activity.Id;
 
         if (content == null) throw new InvalidOperationException("File content is required.");
         if (string.IsNullOrWhiteSpace(fileName)) fileName = "upload";
@@ -229,6 +340,10 @@ public class ActivityService : IActivityService
             Subject = activity.Subject,
             Timestamp = activity.Timestamp,
             OpportunityId = activity.OpportunityId,
+            PersonId = activity.PersonId,
+            // A deal-less row reaching a deal timeline can only have arrived
+            // there through the contact union.
+            IsFromContact = activity.OpportunityId == null,
             Location = activity.Location,
             Attachments = activity.Attachments?
                 .OrderBy(at => at.UploadedAt)

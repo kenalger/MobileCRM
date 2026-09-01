@@ -52,7 +52,6 @@ public class OrganizationService : IOrganizationService
                 Name = membership.Organization.Name,
                 InviteCode = membership.Organization.InviteCode,
                 Role = membership.Role,
-                BusinessType = membership.Organization.BusinessType,
                 OrganizationType = membership.Organization.OrganizationType,
                 MemberCount = memberCount,
                 CreatedAt = membership.Organization.CreatedAt
@@ -70,25 +69,19 @@ public class OrganizationService : IOrganizationService
         // Generate unique invite code
         var inviteCode = await GenerateInviteCodeAsync();
 
-        // Normalize business type — only Realty/Trading are valid; default to Trading.
-        var businessType = string.Equals(request.BusinessType, "Realty", StringComparison.OrdinalIgnoreCase)
-            ? "Realty"
-            : "Trading";
-
         // Validate the new organization type. Required at creation time so
         // every new org enters the system with an intentional value; legacy
         // orgs that pre-date this column complete it later via the setup
         // popup.
         var orgType = OrganizationTypes.Normalize(request.OrganizationType)
             ?? throw new InvalidOperationException(
-                "OrganizationType is required and must be either 'GENERAL' or 'REALTY'.");
+                "OrganizationType is required and must be one of 'GENERAL', 'REALTY', or 'MANUFACTURING'.");
 
         // Create the organization
         var organization = new Organization
         {
             Name = request.Name,
             InviteCode = inviteCode,
-            BusinessType = businessType,
             OrganizationType = orgType,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
@@ -104,6 +97,9 @@ public class OrganizationService : IOrganizationService
             JoinedAt = DateTime.UtcNow
         };
         _context.OrganizationMembers.Add(membership);
+        // Land the creator in the org they just made, and keep them there on refresh.
+        user.CurrentOrganizationId = organization.Id;
+        user.UpdatedAt = DateTime.UtcNow;
         await _context.SaveChangesAsync();
 
         // Seed default activity types (Message/Call/Meeting) for the new org
@@ -150,6 +146,9 @@ public class OrganizationService : IOrganizationService
             JoinedAt = DateTime.UtcNow
         };
         _context.OrganizationMembers.Add(membership);
+        // Land the user in the org they just joined, and keep them there on refresh.
+        user.CurrentOrganizationId = organization.Id;
+        user.UpdatedAt = DateTime.UtcNow;
         await _context.SaveChangesAsync();
 
         // Set the organization nav for MapToDto
@@ -180,7 +179,6 @@ public class OrganizationService : IOrganizationService
             Name = membership.Organization.Name,
             InviteCode = membership.Organization.InviteCode,
             Role = membership.Role,
-            BusinessType = membership.Organization.BusinessType,
             OrganizationType = membership.Organization.OrganizationType,
             MemberCount = memberCount,
             CreatedAt = membership.Organization.CreatedAt
@@ -219,20 +217,15 @@ public class OrganizationService : IOrganizationService
 
         var normalized = OrganizationTypes.Normalize(request.OrganizationType)
             ?? throw new InvalidOperationException(
-                "OrganizationType must be either 'GENERAL' or 'REALTY'.");
+                "OrganizationType must be one of 'GENERAL', 'REALTY', or 'MANUFACTURING'.");
 
         var organization = membership.Organization;
 
-        // Once set, the value is intentionally locked. A future "change type"
-        // flow can relax this, but silently overwriting on subsequent POSTs
-        // would let a malicious admin flip module gating on a live org.
-        if (!string.IsNullOrWhiteSpace(organization.OrganizationType)
-            && !string.Equals(organization.OrganizationType, normalized, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException(
-                "Organization type has already been set and cannot be changed.");
-        }
-
+        // Admins may change the organization type at any time (it is the single
+        // org classification axis since BusinessType was folded in 2026-06-17).
+        // Changing it switches feature-module gating (REALTY → PDMS, MANUFACTURING
+        // → Movere dispatch) and the per-opportunity item rule going forward;
+        // existing deals are not rewritten. This is admin-tier gated above.
         organization.OrganizationType = normalized;
         organization.UpdatedAt = DateTime.UtcNow;
         await _context.SaveChangesAsync();
@@ -244,7 +237,6 @@ public class OrganizationService : IOrganizationService
             Name = organization.Name,
             InviteCode = organization.InviteCode,
             Role = membership.Role,
-            BusinessType = organization.BusinessType,
             OrganizationType = organization.OrganizationType,
             MemberCount = memberCount,
             CreatedAt = organization.CreatedAt,
@@ -353,7 +345,6 @@ public class OrganizationService : IOrganizationService
                 Name = m.Organization.Name,
                 Role = m.Role,
                 MemberCount = m.Organization.Members.Count,
-                BusinessType = m.Organization.BusinessType,
                 OrganizationType = m.Organization.OrganizationType
             })
             .ToListAsync();

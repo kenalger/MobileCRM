@@ -9,9 +9,11 @@ public interface IWeeklyReportService
     Task<string> SendWeeklyReportsAsync(int organizationId);
     Task<WeeklyReportsResponse?> GenerateWeeklyReportsAsync(int organizationId);
 
-    // ── Monthly (1st of current month → today, accumulates for the month) ──
+    // ── Monthly (full calendar month — defaults to previous month) ──
+    // year/month let admins back-fill any historical month. When null, the
+    // service falls back to the previous calendar month (the scheduler path).
     /// <summary>All-orgs monthly send. Called by the background scheduler.</summary>
     Task SendMonthlyReportsAsync();
-    Task<string> SendMonthlyReportsAsync(int organizationId);
-    Task<WeeklyReportsResponse?> GenerateMonthlyReportsAsync(int organizationId);
+    Task<string> SendMonthlyReportsAsync(int organizationId, int? year = null, int? month = null);
+    Task<WeeklyReportsResponse?> GenerateMonthlyReportsAsync(int organizationId, int? year = null, int? month = null);
 }

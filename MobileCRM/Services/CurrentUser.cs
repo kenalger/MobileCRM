@@ -75,7 +75,11 @@ public class CurrentUser : ICurrentUser
             OrganizationId = orgId;
         }
 
-        Role = principal.FindFirst("Role")?.Value ?? "Member";
+        // Trim: at least one production row stores "Admin\n" (OrganizationMembers.Id 73,
+        // org 7 APEX), and both [RequireAdmin] and [RequireConnectionAdmin] match roles
+        // with an Ordinal HashSet — untrimmed whitespace silently turns a real admin into
+        // a non-admin on every gated endpoint. Normalise here, the single read point.
+        Role = principal.FindFirst("Role")?.Value?.Trim() is { Length: > 0 } r ? r : "Member";
     }
 
     private async Task LoadFromPaylaloAsync(ClaimsPrincipal principal, CancellationToken ct)
@@ -133,7 +137,15 @@ public class CurrentUser : ICurrentUser
         UserId = user.Id;
         Email = user.Email;
 
-        var membership = user.OrganizationMemberships.FirstOrDefault();
+        // Paylalo tokens carry no OrganizationId claim, so the active org is
+        // resolved from the DB. Honor the user's last switched-into org
+        // (CurrentOrganizationId) instead of always the first membership —
+        // otherwise a refresh reverts them to the first org they joined.
+        var membership =
+            (user.CurrentOrganizationId.HasValue
+                ? user.OrganizationMemberships.FirstOrDefault(m => m.OrganizationId == user.CurrentOrganizationId.Value)
+                : null)
+            ?? user.OrganizationMemberships.FirstOrDefault();
         if (membership != null)
         {
             OrganizationId = membership.OrganizationId;

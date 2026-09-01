@@ -23,4 +23,7 @@ public class CreatePersonRequest
     public string? CompanyName { get; set; }
 
     public int? SourceId { get; set; }
+
+    [MaxLength(4000)]
+    public string? Notes { get; set; }
 }

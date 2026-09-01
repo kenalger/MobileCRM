@@ -100,13 +100,31 @@ public class AuthController : ControllerBase
     {
         try
         {
-            var response = await _authService.Login(request);
+            var response = await _authService.Login(request, GetIpAddress());
             return Ok(response);
+        }
+        catch (MaintenanceModeException ex)
+        {
+            // 503 + a distinct code so the client shows a maintenance screen
+            // rather than treating this as a bad-credentials 401.
+            return StatusCode(503, new { code = "maintenance", message = ex.Message });
         }
         catch (UnauthorizedAccessException ex)
         {
             return Unauthorized(new { message = ex.Message });
         }
+    }
+
+    // Behind a reverse proxy RemoteIpAddress is the proxy, so prefer the
+    // forwarded header's first hop when present.
+    private string? GetIpAddress()
+    {
+        var forwarded = Request.Headers["X-Forwarded-For"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(forwarded))
+        {
+            return forwarded.Split(',')[0].Trim();
+        }
+        return HttpContext.Connection.RemoteIpAddress?.ToString();
     }
 
     [HttpPost("forgot-password")]

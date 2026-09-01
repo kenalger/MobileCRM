@@ -70,9 +70,11 @@ public class TeamPerformanceReport
     public double MessagesSharePercent { get; set; }
     public double MeetingsSharePercent { get; set; }
 
-    // Aggregate KPI attainment for this user — total activities done (any type) /
-    // sum(target across all KPIs) × 100. Counts every activity logged by the rep
-    // in the period, not just those matching a KPI activity type.
+    // Aggregate KPI attainment for this user. Numerator is LIFETIME activities
+    // (across all months, all types) — matches the "Total" column on the
+    // per-type scorecard so the headline percentage and the row totals reconcile.
+    // Denominator: monthly path = sum(monthly KPI targets); weekly path =
+    // sum(monthly KPI targets) × dayOfMonth ÷ 30 (pro-rated month-to-date).
     public double OverallKpiAttainmentPercent { get; set; }
 
     // Whether this user has at least one ActivityKpi assigned in the org.

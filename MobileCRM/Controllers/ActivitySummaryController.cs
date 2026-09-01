@@ -28,8 +28,9 @@ public class ActivitySummaryController : ControllerBase
     /// <summary>
     /// GET /api/activities/summary?from=2025-01-01&amp;to=2025-02-01
     /// Returns { totalActivities, callCount, messageCount, meetingCount } for
-    /// the caller's organization. Backed by a single GROUP BY query that
-    /// joins Activity → Opportunity (orgId lives on Opportunity).
+    /// the caller's organization. Backed by a single GROUP BY query filtered
+    /// on Activity.OrganizationId — which includes contact-level activities
+    /// that have no deal.
     /// </summary>
     [HttpGet("summary")]
     public async Task<IActionResult> GetSummary(

@@ -3,7 +3,7 @@ namespace MobileCRM.DTOs.Activities;
 /// <summary>
 /// Aggregated activity counts for a single organization, optionally scoped to
 /// a date range. Populated by a single GROUP BY SQL query over
-/// Activities JOIN Opportunities (OrganizationId is on Opportunity).
+/// Filtered on Activities.OrganizationId (denormalized 2026-08-12).
 /// </summary>
 public class ActivitySummaryResponse
 {

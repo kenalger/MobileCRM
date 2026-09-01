@@ -104,6 +104,10 @@ public class WeeklyReportBackgroundService : BackgroundService
             isFirstMonday ? "YES" : "NO",
             isFirstMonday);
 
+        using var heartbeatScope = _serviceProvider.CreateScope();
+        var heartbeat = heartbeatScope.ServiceProvider.GetRequiredService<IJobHeartbeatService>();
+        await heartbeat.RecordStartAsync(JobNames.WeeklyReport);
+
         try
         {
             using var scope = _serviceProvider.CreateScope();
@@ -118,10 +122,12 @@ public class WeeklyReportBackgroundService : BackgroundService
                 await reportService.SendMonthlyReportsAsync();
             }
 
+            await heartbeat.RecordSuccessAsync(JobNames.WeeklyReport);
             _logger.LogInformation("Reports completed successfully.");
         }
         catch (Exception ex)
         {
+            await heartbeat.RecordFailureAsync(JobNames.WeeklyReport, ex);
             _logger.LogError(ex, "Weekly/monthly report generation failed.");
         }
     }

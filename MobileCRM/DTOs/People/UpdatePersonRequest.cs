@@ -24,5 +24,8 @@ public class UpdatePersonRequest
 
     public int? SourceId { get; set; }
 
+    [MaxLength(4000)]
+    public string? Notes { get; set; }
+
     public bool IsActive { get; set; } = true;
 }

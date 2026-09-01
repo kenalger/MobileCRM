@@ -17,6 +17,7 @@ public class PersonRepository : IPersonRepository
     {
         return await _context.Persons
             .Include(p => p.Source)
+            .Include(p => p.OwnerUser)
             .FirstOrDefaultAsync(p => p.Id == id && p.OrganizationId == organizationId);
     }
 
@@ -33,6 +34,7 @@ public class PersonRepository : IPersonRepository
     {
         var query = _context.Persons
             .Include(p => p.Source)
+            .Include(p => p.OwnerUser)
             .Where(p => p.OrganizationId == organizationId);
 
         // Filter precedence:
@@ -58,7 +60,7 @@ public class PersonRepository : IPersonRepository
             query = query.Where(p =>
                 p.FirstName.ToLower().Contains(term) ||
                 p.LastName.ToLower().Contains(term) ||
-                p.Email.ToLower().Contains(term) ||
+                (p.Email != null && p.Email.ToLower().Contains(term)) ||
                 (p.Phone != null && p.Phone.Contains(term)) ||
                 (p.CompanyName != null && p.CompanyName.ToLower().Contains(term)));
         }

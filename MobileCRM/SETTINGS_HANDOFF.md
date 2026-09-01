@@ -1,8 +1,12 @@
 # Settings Redesign Handoff
 
 **Date started:** 2026-05-25
-**Last updated:** 2026-05-25
+**Last updated:** 2026-06-02 (status note only — no settings code changed this session)
 **Status:** Phase 1 shipped — IA refactor (web + mobile). Phases 2-4 backlog below.
+
+> **2026-06-02 cross-ref:** No Settings code touched this session. Unrelated work on Contacts owner-display, Insights modal data-leak fixes, and the new deal Reassign action is documented in `MEMBER_PERFORMANCE_HANDOFF.md`.
+
+> **2026-06-10 update:** The prospect auto-reassign/auto-release background services were **removed entirely** (Ken's call — no automatic ownership changes on deals or contacts). The Phase 2 backlog below originally planned an `AutoReassignDays` org setting and per-org wiring of `ProspectAutoReassignService` — those items are now obsolete and struck from the plan. One small Settings.tsx text change landed: the Workspace ComingSoonCard no longer mentions an auto-release threshold. Details in `MEMBER_PERFORMANCE_HANDOFF.md`.
 
 ---
 
@@ -120,7 +124,6 @@ Each phase is independently shippable. Backend changes call out the data model a
 - New entity `OrganizationSettings` (one row per org):
   ```
   OrganizationId (PK, FK Organizations)
-  AutoReassignDays         int     default 14
   WeeklyReportDow          int     default 1   // Monday
   WeeklyReportHourUtc      int     default 13  // 9am Manila
   BusinessHoursStartUtc    int?    null
@@ -135,21 +138,21 @@ Each phase is independently shippable. Backend changes call out the data model a
   - `PUT /api/account/profile`  (name, jobTitle, phone)
   - `POST /api/account/avatar`  (multipart → Supabase Storage; returns AvatarUrl)
   - `GET/PUT /api/organizations/settings`  (org-admin only; uses [[OrganizationSettings]])
-- Wire `ProspectAutoReassignService` and `WeeklyReportBackgroundService` to read from `OrganizationSettings` per-org instead of global `appsettings.json` keys.
+- Wire `WeeklyReportBackgroundService` to read from `OrganizationSettings` per-org instead of global `appsettings.json` keys. (~~`ProspectAutoReassignService`~~ — removed 2026-06-10, no auto-reassign anymore.)
 - Migration name suggestion: `AddUserProfileFieldsAndOrgSettings`.
 
 **Supabase Storage.** Provision a bucket for avatars (e.g. `avatars/`) with public read + auth-only write. Confirm with Ken whether to reuse an existing bucket or create new.
 
 **Web UI.**
 - Replace `ProfileSection`'s "Coming soon" card with an editable form (avatar upload, name, jobTitle, phone). Sticky save footer when dirty.
-- Replace `WorkspaceSection`'s policies "Coming soon" with an "Organization Profile" subsection (name/logo/currency/timezone/industry) and a "Policies" subsection (auto-reassign threshold, weekly-report schedule, business hours).
+- Replace `WorkspaceSection`'s policies "Coming soon" with an "Organization Profile" subsection (name/logo/currency/timezone/industry) and a "Policies" subsection (weekly-report schedule, business hours — auto-reassign threshold dropped, feature removed 2026-06-10).
 
 **Mobile UI.**
 - `app/settings/profile.tsx`: add an "Edit" button that pushes a new `app/settings/profile-edit.tsx`. Same fields as web.
 - `app/settings/appearance.tsx`: port the web `ThemeSwitcher` (needs a theme store first — there is none on mobile today; reserve a `useThemeStore` hook).
 - `app/settings/workspace.tsx`: add the same two subsections as web.
 
-**Risk.** Medium. New migration, new Supabase bucket. Per-org settings change behavior of two background services — feature-flag the read-path during rollout.
+**Risk.** Medium. New migration, new Supabase bucket. Per-org settings change behavior of the weekly-report background service — feature-flag the read-path during rollout.
 
 ---
 

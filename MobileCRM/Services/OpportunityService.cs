@@ -2,8 +2,12 @@ using Microsoft.EntityFrameworkCore;
 using MobileCRM.Data;
 using MobileCRM.DTOs.Common;
 using MobileCRM.DTOs.Opportunities;
+using MobileCRM.DTOs.Organizations;
 using MobileCRM.Models;
 using MobileCRM.Repositories;
+using MobileCRM.Services.Connections;
+using MobileCRM.Services.GoogleChat;
+using MobileCRM.Services.Meta;
 
 namespace MobileCRM.Services;
 
@@ -11,11 +15,28 @@ public class OpportunityService : IOpportunityService
 {
     private readonly IOpportunityRepository _opportunityRepo;
     private readonly AppDbContext _context;
+    private readonly IConnectionRepository _connectionRepo;
+    private readonly IConnectionCrypto _crypto;
+    private readonly IRemoteConnectionClient _remote;
+    private readonly IGoogleChatService _chat;
+    private readonly ILogger<OpportunityService> _log;
 
-    public OpportunityService(IOpportunityRepository opportunityRepo, AppDbContext context)
+    public OpportunityService(
+        IOpportunityRepository opportunityRepo,
+        AppDbContext context,
+        IConnectionRepository connectionRepo,
+        IConnectionCrypto crypto,
+        IRemoteConnectionClient remote,
+        IGoogleChatService chat,
+        ILogger<OpportunityService> log)
     {
         _opportunityRepo = opportunityRepo;
         _context = context;
+        _connectionRepo = connectionRepo;
+        _crypto = crypto;
+        _remote = remote;
+        _chat = chat;
+        _log = log;
     }
 
     public async Task<OpportunityResponse?> GetByIdAsync(Guid id, int organizationId)
@@ -34,12 +55,12 @@ public class OpportunityService : IOpportunityService
         IReadOnlyList<string>? statuses = null,
         IReadOnlyList<string>? ratings = null,
         IReadOnlyList<int>? ownerUserIds = null,
-        bool includeReleased = false,
+        IReadOnlyList<Guid>? personIds = null,
         bool releasedOnly = false)
     {
         var (items, totalCount, totalAmount) = await _opportunityRepo.GetPagedAsync(
             organizationId, page, pageSize, search, ownerUserId, salesStageIds, statuses, ratings, ownerUserIds,
-            includeReleased, releasedOnly);
+            personIds, releasedOnly);
 
         return new PagedResponse<OpportunityResponse>
         {
@@ -58,7 +79,7 @@ public class OpportunityService : IOpportunityService
             ?? throw new InvalidOperationException("Organization not found.");
 
         var normalizedItems = NormalizeIncomingItems(request.Items, request.Item);
-        EnforceBusinessTypeRules(organization.BusinessType, normalizedItems, request.Item);
+        EnforceItemRules(organization.OrganizationType, normalizedItems, request.Item);
 
         var opportunityId = Guid.NewGuid();
         var opportunity = new Opportunity
@@ -73,7 +94,8 @@ public class OpportunityService : IOpportunityService
             // - else fall back to whatever Item was sent (or empty)
             Item = ResolveLegacyItemColumn(normalizedItems, request.Item),
             Amount = request.Amount,
-            ExpectedCloseDateUtc = request.ExpectedCloseDateUtc ?? DateTime.UtcNow.AddDays(30),
+            ExpectedCloseDateUtc = request.ExpectedCloseDateUtc
+                ?? await ResolveDefaultCloseDateAsync(request.PersonId, organizationId),
             Status = "Open",
             SalesStageId = request.SalesStageId,
             PersonId = request.PersonId,
@@ -94,7 +116,33 @@ public class OpportunityService : IOpportunityService
         await _context.SaveChangesAsync();
 
         var saved = await _opportunityRepo.GetByIdAsync(opportunity.Id, organizationId);
+        await _chat.NotifyDealOwnerAsync(saved!.OwnerUser, saved, "New deal assigned to you");
         return MapToResponse(saved!);
+    }
+
+    /// <summary>
+    /// Default expected close date for a newly-created deal when the caller
+    /// didn't specify one. Deals whose linked contact originated from a Facebook
+    /// Messenger lead (the contact's <see cref="Source"/> is
+    /// <see cref="MetaConstants.MessengerSourceName"/>) get a calendar +1 month
+    /// horizon; every other deal keeps the standard +30 days.
+    /// </summary>
+    private async Task<DateTime> ResolveDefaultCloseDateAsync(Guid? personId, int organizationId)
+    {
+        if (personId is Guid pid)
+        {
+            var sourceName = await _context.Persons
+                .Where(p => p.Id == pid && p.OrganizationId == organizationId)
+                .Select(p => p.Source != null ? p.Source.Name : null)
+                .FirstOrDefaultAsync();
+
+            if (string.Equals(sourceName, MetaConstants.MessengerSourceName, StringComparison.OrdinalIgnoreCase))
+            {
+                return DateTime.UtcNow.AddMonths(1);
+            }
+        }
+
+        return DateTime.UtcNow.AddDays(30);
     }
 
     public async Task<OpportunityResponse?> UpdateAsync(Guid id, UpdateOpportunityRequest request, int organizationId, int changedByUserId = 0)
@@ -113,7 +161,7 @@ public class OpportunityService : IOpportunityService
             ?? throw new InvalidOperationException("Organization not found.");
 
         var normalizedItems = NormalizeIncomingItems(request.Items, request.Item);
-        EnforceBusinessTypeRules(organization.BusinessType, normalizedItems, request.Item);
+        EnforceItemRules(organization.OrganizationType, normalizedItems, request.Item);
 
         opportunity.Name = request.Name;
         opportunity.Description = request.Description;
@@ -123,6 +171,12 @@ public class OpportunityService : IOpportunityService
         opportunity.Status = request.Status;
         opportunity.SalesStageId = request.SalesStageId;
         opportunity.CloseReason = request.CloseReason;
+        // Re-pointing a deal at a different contact deliberately does NOT rewrite
+        // Activity.PersonId on activities already logged against it. Those rows
+        // record who was actually contacted at the time; retro-stamping them onto
+        // the new contact would fabricate interaction history. Consequence: an
+        // old activity stays on the ORIGINAL contact's timeline even though the
+        // deal now points elsewhere. That is the intended reading.
         opportunity.PersonId = request.PersonId;
 
         // Replace child items: remove existing tracked items, then explicitly Add the new
@@ -279,6 +333,7 @@ public class OpportunityService : IOpportunityService
         await _context.SaveChangesAsync();
 
         var saved = await _opportunityRepo.GetByIdAsync(id, organizationId);
+        await _chat.NotifyDealOwnerAsync(saved!.OwnerUser, saved, "Deal reassigned to you");
         return MapToResponse(saved!);
     }
 
@@ -437,11 +492,17 @@ public class OpportunityService : IOpportunityService
         return legacyItem ?? string.Empty;
     }
 
-    private static void EnforceBusinessTypeRules(string businessType, List<OpportunityItemDTO> items, string? legacyItem)
+    /// <summary>
+    /// Per-opportunity item-count rule, derived from the org's OrganizationType
+    /// (the former BusinessType axis was folded into this on 2026-06-17):
+    ///   REALTY → exactly one item (one property/unit per deal);
+    ///   GENERAL / MANUFACTURING / unset → one or more items.
+    /// </summary>
+    private static void EnforceItemRules(string? organizationType, List<OpportunityItemDTO> items, string? legacyItem)
     {
         var hasLegacy = !string.IsNullOrWhiteSpace(legacyItem);
 
-        if (string.Equals(businessType, "Realty", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(organizationType, OrganizationTypes.Realty, StringComparison.OrdinalIgnoreCase))
         {
             if (items.Count > 1)
                 throw new InvalidOperationException("Realty opportunities can only have one item.");
@@ -449,12 +510,115 @@ public class OpportunityService : IOpportunityService
             if (items.Count == 0 && !hasLegacy)
                 throw new InvalidOperationException("Realty opportunity must have one item.");
         }
-        else if (string.Equals(businessType, "Trading", StringComparison.OrdinalIgnoreCase))
+        else
         {
+            // GENERAL / MANUFACTURING (and legacy orgs that haven't set a type
+            // yet) allow multiple line items; at least one is required.
             if (items.Count == 0 && !hasLegacy)
-                throw new InvalidOperationException("Trading opportunity must have at least one item.");
+                throw new InvalidOperationException("An opportunity must have at least one item.");
         }
     }
+
+    // ──── Convert to Dispatch (Movere handoff) ────
+
+    public async Task<ConvertToDispatchResponse> ConvertToDispatchAsync(
+        int organizationId, int currentUserId, Guid id, bool force, CancellationToken ct)
+    {
+        var deal = await _opportunityRepo.GetByIdAsync(id, organizationId)
+            ?? throw new KeyNotFoundException("Deal not found.");
+
+        if (!string.Equals(deal.Status, "Won", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Only Won deals can be converted to a dispatch.");
+
+        if (deal.PersonId is null)
+            throw new InvalidOperationException("Deal has no contact — assign a contact before dispatching.");
+
+        // Idempotency — short-circuit unless the caller explicitly forces a re-push.
+        if (!force && deal.ConvertedToDispatchAtUtc.HasValue && deal.RemoteDispatchId.HasValue)
+        {
+            return new ConvertToDispatchResponse
+            {
+                Ok = true,
+                AlreadyConverted = true,
+                RemoteDispatchId = deal.RemoteDispatchId,
+                ConvertedAtUtc = deal.ConvertedToDispatchAtUtc,
+            };
+        }
+
+        var connection = await _connectionRepo.GetActiveMovereConnectionAsync(organizationId, ct)
+            ?? throw new InvalidOperationException("No active Movere connection. Pair with a Movere workspace first.");
+        if (string.IsNullOrEmpty(connection.OutboundKeyCiphertext))
+            throw new InvalidOperationException("This Movere connection has no outbound key stored. Revoke and re-pair.");
+
+        var outboundKey = _crypto.Unprotect(connection.OutboundKeyCiphertext);
+
+        var payload = BuildDispatchSnapshot(deal, organizationId);
+        var result = await _remote.SendDispatchAsync(
+            connection.RemoteSystem, connection.RemoteFunctionsUrl, outboundKey, payload, ct);
+
+        if (!result.Ok || result.RemoteDispatchId is null)
+        {
+            throw new InvalidOperationException(
+                $"Movere rejected the dispatch ({result.StatusCode}): {result.Error ?? "unknown error"}");
+        }
+
+        var now = DateTime.UtcNow;
+        deal.ConvertedToDispatchAtUtc = now;
+        deal.RemoteDispatchId = result.RemoteDispatchId;
+        deal.UpdatedAtUtc = now;
+        await _context.SaveChangesAsync(ct);
+
+        return new ConvertToDispatchResponse
+        {
+            Ok = true,
+            AlreadyConverted = false,
+            RemoteDispatchId = result.RemoteDispatchId,
+            ConvertedAtUtc = now,
+        };
+    }
+
+    /// <summary>Builds the <c>deal.won</c> snapshot envelope sent to Movere's
+    /// <c>receive-dispatch</c> route. Mirrors the PDMS reservation snapshot
+    /// shape (see Skills/connectiontoacs.md).</summary>
+    private static object BuildDispatchSnapshot(Opportunity d, int crmOrgId) => new
+    {
+        kind = "deal.won",
+        schemaVersion = 1,
+        source = new { crmOrgId, crmOpportunityId = d.Id },
+        deal = new
+        {
+            name = d.Name,
+            description = d.Description,
+            status = d.Status,
+            amount = d.Amount,
+            rating = d.Rating,
+            expectedCloseDateUtc = d.ExpectedCloseDateUtc,
+            agent = new
+            {
+                id = d.OwnerUserId,
+                name = FullName(d.OwnerUser),
+                email = d.OwnerUser?.Email ?? string.Empty,
+            },
+            items = d.OpportunityItems?.Select(i => new
+            {
+                itemName = i.ItemName,
+                quantity = i.Quantity,
+                price = i.Price,
+                lineTotal = i.Quantity * i.Price,
+            }).ToList() ?? new(),
+        },
+        client = new
+        {
+            displayName = $"{d.Person?.FirstName} {d.Person?.LastName}".Trim(),
+            personId = d.PersonId,
+            email = d.Person?.Email,
+            phone = d.Person?.Phone,
+            companyName = d.Person?.CompanyName,
+        },
+    };
+
+    private static string FullName(User? u) =>
+        u is null ? string.Empty : $"{u.FirstName} {u.LastName}".Trim();
 
     internal static OpportunityResponse MapToResponse(Opportunity opportunity)
     {
@@ -485,6 +649,9 @@ public class OpportunityService : IOpportunityService
             Id = opportunity.Id,
             OrganizationId = opportunity.OrganizationId,
             OwnerUserId = opportunity.OwnerUserId,
+            OwnerUserName = opportunity.OwnerUser != null
+                ? $"{opportunity.OwnerUser.FirstName} {opportunity.OwnerUser.LastName}".Trim()
+                : null,
             Name = opportunity.Name,
             Description = opportunity.Description,
             Item = opportunity.Item,
@@ -502,6 +669,14 @@ public class OpportunityService : IOpportunityService
                 : null,
             PersonCompanyName = opportunity.Person?.CompanyName,
             IsReleased = opportunity.IsReleased,
+            ConvertedToDispatchAtUtc = opportunity.ConvertedToDispatchAtUtc,
+            RemoteDispatchId = opportunity.RemoteDispatchId,
+            TradingSalesOrderId = opportunity.TradingSalesOrderId,
+            TradingSalesOrderNo = opportunity.TradingSalesOrderNo,
+            TradingSalesOrderAtUtc = opportunity.TradingSalesOrderAtUtc,
+            TradingSoApprovedStatus = opportunity.TradingSoApprovedStatus,
+            TradingSoApprovedAtUtc = opportunity.TradingSoApprovedAtUtc,
+            TradingSoApprovalNotifiedAtUtc = opportunity.TradingSoApprovalNotifiedAtUtc,
             CreatedAtUtc = opportunity.CreatedAtUtc,
             UpdatedAtUtc = opportunity.UpdatedAtUtc
         };

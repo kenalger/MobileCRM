@@ -33,6 +33,14 @@ public class AccountService : IAccountService
         user.DisabledDate = DateTime.UtcNow;
         user.UpdatedAt = DateTime.UtcNow;
 
+        // This is a *self*-disable, so the re-enable-by-email flow stays open.
+        // Set explicitly rather than relying on the column already being false:
+        // a user who self-disables after a lifted suspension must not inherit
+        // the stale flag and lock themselves out of their own recovery.
+        user.DisabledBySuperAdmin = false;
+        user.DisabledByUserId = null;
+        user.SuspensionReason = null;
+
         // Cut active push tokens so the disabled user stops receiving FCM
         // notifications immediately. Reuses the existing DevicePushTokens
         // table — no schema change.
@@ -51,6 +59,18 @@ public class AccountService : IAccountService
         // Only issue a code for known + currently-disabled accounts. Caller
         // gets a generic success message either way (security rule §6).
         if (user == null || !user.IsDisabled) return;
+
+        // A super-admin suspension is not self-recoverable — otherwise the
+        // suspended user simply requests a code and restores themselves,
+        // making suspension unenforceable. No code, no email; the caller still
+        // gets the same generic response so nothing is leaked.
+        if (user.DisabledBySuperAdmin)
+        {
+            _logger.LogInformation(
+                "Re-enable code requested for user {UserId}, but the account is suspended by a super admin. No code issued.",
+                user.Id);
+            return;
+        }
 
         // Invalidate any prior outstanding codes — only the latest one wins.
         var prior = _db.AccountEnableRequests
@@ -98,6 +118,14 @@ public class AccountService : IAccountService
             // Account already enabled — treat as success so a stale code
             // tap doesn't read as an error to the user.
             return;
+        }
+
+        // Belt-and-braces with the RequestEnableAsync guard: even if the caller
+        // holds a code issued before the suspension, it cannot lift one.
+        if (user.DisabledBySuperAdmin)
+        {
+            throw new InvalidOperationException(
+                "Your account has been suspended by an administrator. Please contact support.");
         }
 
         // Latest unused, non-expired row only — earlier codes were marked

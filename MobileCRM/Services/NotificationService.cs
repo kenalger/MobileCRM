@@ -110,12 +110,21 @@ public class NotificationService : INotificationService
 
             if (!activityExists)
             {
+                // Mirror the deal timeline's read-time union: the contact's
+                // pre-deal activities count as activity on this deal, so a deal
+                // whose contact was already worked is not nagged as untouched.
                 var hasActivityToday = await _context.Activities
-                    .AnyAsync(a => a.OpportunityId == prospect.Id
+                    .AnyAsync(a => (a.OpportunityId == prospect.Id
+                                    || (prospect.PersonId != null
+                                        && a.OpportunityId == null
+                                        && a.PersonId == prospect.PersonId))
                                 && a.Timestamp.Date == today);
 
                 var totalActivities = await _context.Activities
-                    .CountAsync(a => a.OpportunityId == prospect.Id);
+                    .CountAsync(a => a.OpportunityId == prospect.Id
+                                  || (prospect.PersonId != null
+                                      && a.OpportunityId == null
+                                      && a.PersonId == prospect.PersonId));
 
                 if (!hasActivityToday || totalActivities == 0)
                 {

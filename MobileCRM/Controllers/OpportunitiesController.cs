@@ -21,13 +21,13 @@ public class OpportunitiesController : ControllerBase
         _currentUser = currentUser;
     }
 
-    // All deals within the current user's organization.
-    // Restricted to Admin / CoAdmin / Supervisor — regular sales users must
-    // hit /by-user (or /by-organization-and-user) to see only their own deals.
+    // All deals within the current user's organization. Released deals are
+    // excluded — they live exclusively on the Released tab. Restricted to
+    // Admin / CoAdmin / Supervisor — regular sales users must hit /by-user
+    // (or /by-organization-and-user) to see only their own deals.
     // The optional ownerUserId query param is a comma-separated list of seller
     // IDs used by the "filter by owner" checkbox group on the All Deals view.
-    // Set released=true to show ONLY released deals (powers the "Released" tab,
-    // accessible to every member regardless of role).
+    // Set released=true to show ONLY released deals (powers the Released tab).
     [HttpGet("by-organization")]
     [RequireAdmin]
     public async Task<IActionResult> GetByOrganization(
@@ -38,6 +38,7 @@ public class OpportunitiesController : ControllerBase
         [FromQuery] string? status = null,
         [FromQuery] string? rating = null,
         [FromQuery] string? ownerUserId = null,
+        [FromQuery] string? personId = null,
         [FromQuery] bool released = false)
     {
         if (page < 1) page = 1;
@@ -47,13 +48,14 @@ public class OpportunitiesController : ControllerBase
         var result = await _opportunityService.GetPagedAsync(
             GetOrgId(), page, pageSize, search, null,
             ParseInts(stage), ParseStrings(status), ParseStrings(rating),
-            ParseInts(ownerUserId), includeReleased: false, releasedOnly: released);
+            ParseInts(ownerUserId), ParseGuids(personId), releasedOnly: released);
         return Ok(result);
     }
 
-    // "My Deals" view — owned-by-me OR released (so regular sellers see the
-    // claimable pool alongside their own work). Set released=true to restrict
-    // to only the released pool (powers the Released tab for non-admin users).
+    // "My Deals" view — strictly owned-by-me. Released deals are NOT mixed in;
+    // the claim pool lives on the Released tab. Set released=true to restrict
+    // the response to the org-wide released pool (powers the Released tab —
+    // the userId filter is ignored server-side when released=true).
     [HttpGet("by-user")]
     public async Task<IActionResult> GetByUser(
         [FromQuery] int page = 1,
@@ -62,6 +64,7 @@ public class OpportunitiesController : ControllerBase
         [FromQuery] string? stage = null,
         [FromQuery] string? status = null,
         [FromQuery] string? rating = null,
+        [FromQuery] string? personId = null,
         [FromQuery] bool released = false)
     {
         if (page < 1) page = 1;
@@ -71,7 +74,7 @@ public class OpportunitiesController : ControllerBase
         var result = await _opportunityService.GetPagedAsync(
             GetOrgId(), page, pageSize, search, GetUserId(),
             ParseInts(stage), ParseStrings(status), ParseStrings(rating),
-            null, includeReleased: !released, releasedOnly: released);
+            null, ParseGuids(personId), releasedOnly: released);
         return Ok(result);
     }
 
@@ -85,6 +88,7 @@ public class OpportunitiesController : ControllerBase
         [FromQuery] string? stage = null,
         [FromQuery] string? status = null,
         [FromQuery] string? rating = null,
+        [FromQuery] string? personId = null,
         [FromQuery] bool released = false)
     {
         if (page < 1) page = 1;
@@ -94,7 +98,7 @@ public class OpportunitiesController : ControllerBase
         var result = await _opportunityService.GetPagedAsync(
             GetOrgId(), page, pageSize, search, GetUserId(),
             ParseInts(stage), ParseStrings(status), ParseStrings(rating),
-            null, includeReleased: !released, releasedOnly: released);
+            null, ParseGuids(personId), releasedOnly: released);
         return Ok(result);
     }
 
@@ -164,6 +168,25 @@ public class OpportunitiesController : ControllerBase
         return Ok(opportunity);
     }
 
+    // Reassign a deal to another member of the same org. Mirrors the contact
+    // reassign flow — IsReleased is left untouched so release/claim semantics
+    // are unaffected. Service layer verifies the target user is a member.
+    [HttpPost("{id:guid}/reassign")]
+    public async Task<IActionResult> Reassign(Guid id, [FromBody] ReassignOpportunityRequest request)
+    {
+        try
+        {
+            var opportunity = await _opportunityService.ReassignAsync(
+                id, request.NewOwnerUserId, request.Reason, GetUserId(), GetOrgId());
+            if (opportunity == null) return NotFound();
+            return Ok(opportunity);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+    }
+
     // Mark the deal as released to the org. Available to any member — the
     // common path is the current owner releasing their own deal; admins can
     // also release any deal in the org. Closed deals are rejected by the
@@ -200,6 +223,23 @@ public class OpportunitiesController : ControllerBase
         }
     }
 
+    // Push a Won deal to Movere as a dispatch record. Manufacturing orgs only
+    // (OrganizationType == MANUFACTURING, enforced by [RequireManufacturingOrg]).
+    // Idempotent: re-calling returns the cached remote dispatch id unless
+    // ?force=true is passed. See Skills/connectiontoacs.md.
+    [HttpPost("{id:guid}/convert-to-dispatch")]
+    [RequireManufacturingOrg]
+    public async Task<IActionResult> ConvertToDispatch(Guid id, [FromQuery] bool force, CancellationToken ct)
+    {
+        try
+        {
+            var res = await _opportunityService.ConvertToDispatchAsync(GetOrgId(), GetUserId(), id, force, ct);
+            return Ok(res);
+        }
+        catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }
+        catch (InvalidOperationException ex) { return BadRequest(new { message = ex.Message }); }
+    }
+
     private int GetUserId() => _currentUser.UserId;
     private int GetOrgId() => _currentUser.OrganizationId;
 
@@ -226,5 +266,17 @@ public class OpportunitiesController : ControllerBase
             .Distinct(StringComparer.Ordinal)
             .ToList();
         return values.Count == 0 ? null : values;
+    }
+
+    private static List<Guid>? ParseGuids(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var ids = raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(s => Guid.TryParse(s, out var g) ? (Guid?)g : null)
+            .Where(g => g.HasValue)
+            .Select(g => g!.Value)
+            .Distinct()
+            .ToList();
+        return ids.Count == 0 ? null : ids;
     }
 }

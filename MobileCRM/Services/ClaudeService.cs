@@ -87,8 +87,12 @@ public class ClaudeService : IClaudeService
 
         if (opp == null) return null;
 
+        // Same union as the deal timeline — the AI context should see the
+        // contact's pre-deal history, which is often the only interaction
+        // record on a freshly created deal.
         var activities = await _context.Activities
-            .Where(a => a.OpportunityId == opportunityId)
+            .Where(a => a.OpportunityId == opportunityId
+                || (opp.PersonId != null && a.OpportunityId == null && a.PersonId == opp.PersonId))
             .OrderByDescending(a => a.Timestamp)
             .Take(5)
             .ToListAsync();

@@ -64,6 +64,7 @@ public class PeopleService : IPeopleService
             Phone = request.Phone,
             CompanyName = request.CompanyName,
             SourceId = request.SourceId,
+            Notes = request.Notes,
         };
 
         await _personRepo.CreateAsync(person);
@@ -84,6 +85,7 @@ public class PeopleService : IPeopleService
         person.Phone = request.Phone;
         person.CompanyName = request.CompanyName;
         person.SourceId = request.SourceId;
+        person.Notes = request.Notes;
         person.IsActive = request.IsActive;
 
         if (!string.IsNullOrEmpty(request.Status))
@@ -141,14 +143,18 @@ public class PeopleService : IPeopleService
             Id = person.Id,
             OrganizationId = person.OrganizationId,
             OwnerUserId = person.OwnerUserId,
+            OwnerName = person.OwnerUser == null
+                ? null
+                : $"{person.OwnerUser.FirstName} {person.OwnerUser.LastName}".Trim(),
             Status = person.Status,
             FirstName = person.FirstName,
             LastName = person.LastName,
-            Email = person.Email,
+            Email = person.Email ?? string.Empty,
             Phone = person.Phone,
             CompanyName = person.CompanyName,
             SourceId = person.SourceId,
             SourceName = person.Source?.Name,
+            Notes = person.Notes,
             IsActive = person.IsActive,
             CreatedAtUtc = person.CreatedAtUtc,
             UpdatedAtUtc = person.UpdatedAtUtc,

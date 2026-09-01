@@ -15,18 +15,14 @@ public class Organization
     public string InviteCode { get; set; } = string.Empty;
 
     /// <summary>
-    /// "Realty" → only one item per opportunity. "Trading" → multiple items allowed.
-    /// Defaults to "Trading" so existing orgs keep current multi-item-friendly behavior.
-    /// </summary>
-    [MaxLength(20)]
-    public string BusinessType { get; set; } = "Trading";
-
-    /// <summary>
-    /// Top-level organization classification used to gate feature modules.
-    /// "GENERAL" → standard CRM/dispatch. "REALTY" → property/deal-focused.
-    /// Nullable on purpose: existing production orgs have no value yet and
-    /// the admin must intentionally pick one via the setup popup before the
-    /// org can be used normally.
+    /// The single organization classification axis (the former
+    /// <c>BusinessType</c> was folded into this on 2026-06-17). Values:
+    /// "GENERAL" → standard CRM, multi-item opportunities;
+    /// "REALTY" → property-focused, single-item opportunities, unlocks PDMS modules;
+    /// "MANUFACTURING" → multi-item opportunities, unlocks Convert-to-Dispatch to Movere.
+    /// Nullable on purpose: existing production orgs have no value yet and the
+    /// admin must intentionally pick one via the setup popup before the org can
+    /// be used normally. Validate/normalise via <c>DTOs.Organizations.OrganizationTypes</c>.
     /// </summary>
     [MaxLength(20)]
     public string? OrganizationType { get; set; }
